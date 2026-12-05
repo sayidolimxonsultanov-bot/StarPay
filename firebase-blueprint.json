@@ -1,0 +1,349 @@
+{
+  "entities": {
+    "UserRecord": {
+      "title": "UserRecord",
+      "description": "Authenticated user account metadata stored privately for owner and admin.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "email": { "type": "string", "format": "email", "maxLength": 254 },
+        "emailVerified": { "type": "boolean" },
+        "username": { "type": "string", "minLength": 2, "maxLength": 40 },
+        "authProvider": { "type": "string", "enum": ["google", "email", "roblox"] },
+        "role": { "type": "string", "enum": ["user", "admin"] },
+        "rememberMe": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "lastLoginAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "email", "emailVerified", "username", "authProvider", "role", "createdAt", "lastLoginAt"]
+    },
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "User preferences, linked Roblox display identity, and bonus flags.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "username": { "type": "string", "minLength": 2, "maxLength": 40 },
+        "avatarUrl": { "type": "string", "maxLength": 512 },
+        "language": { "type": "string", "enum": ["ru", "uz", "en"] },
+        "theme": { "type": "string", "enum": ["dark", "light"] },
+        "marketingNotifications": { "type": "boolean" },
+        "robloxUsername": { "type": "string", "maxLength": 40 },
+        "robloxUserId": { "type": "string", "maxLength": 32 },
+        "promo100Claimed": { "type": "boolean" },
+        "secretBonusClaimed": { "type": "boolean" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "username", "language", "theme", "marketingNotifications", "promo100Claimed", "secretBonusClaimed", "updatedAt"]
+    },
+    "Order": {
+      "title": "Order",
+      "description": "Robux order with verified Roblox lookup info, bonus breakdown, payment method, and status timeline.",
+      "type": "object",
+      "properties": {
+        "orderNumber": { "type": "string", "minLength": 4, "maxLength": 32 },
+        "userId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "userEmail": { "type": "string", "format": "email", "maxLength": 254 },
+        "robloxUsername": { "type": "string", "minLength": 3, "maxLength": 32 },
+        "robloxUserId": { "type": "string", "minLength": 1, "maxLength": 32 },
+        "robloxDisplayName": { "type": "string", "maxLength": 64 },
+        "robloxAvatar": { "type": "string", "maxLength": 512 },
+        "robuxAmount": { "type": "integer" },
+        "bonusRobux": { "type": "integer" },
+        "promoBonusRobux": { "type": "integer" },
+        "totalRobux": { "type": "integer" },
+        "basePriceUzs": { "type": "integer" },
+        "discountUzs": { "type": "integer" },
+        "totalPriceUzs": { "type": "integer" },
+        "promoCode": { "type": "string", "maxLength": 32 },
+        "referralRewarded": { "type": "boolean" },
+        "paymentMethod": { "type": "string", "enum": ["click", "payme", "paynet"] },
+        "status": {
+          "type": "string",
+          "enum": ["pending_payment", "receipt_sent", "under_review", "payment_confirmed", "processing", "completed", "rejected"]
+        },
+        "receiptId": { "type": "string", "maxLength": 128 },
+        "receiptFileName": { "type": "string", "maxLength": 256 },
+        "receiptMimeType": { "type": "string", "maxLength": 64 },
+        "adminNote": { "type": "string", "maxLength": 500 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "orderNumber", "userId", "userEmail", "robloxUsername", "robloxUserId",
+        "robuxAmount", "bonusRobux", "promoBonusRobux", "totalRobux",
+        "basePriceUzs", "discountUzs", "totalPriceUzs", "paymentMethod", "status",
+        "createdAt", "updatedAt"
+      ]
+    },
+    "Payment": {
+      "title": "Payment",
+      "description": "Payment record linked to an order.",
+      "type": "object",
+      "properties": {
+        "orderId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "orderNumber": { "type": "string", "maxLength": 32 },
+        "userId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "method": { "type": "string", "enum": ["click", "payme", "paynet"] },
+        "amountUzs": { "type": "integer" },
+        "status": { "type": "string", "enum": ["pending", "submitted", "confirmed", "rejected"] },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["orderId", "orderNumber", "userId", "method", "amountUzs", "status", "createdAt", "updatedAt"]
+    },
+    "Receipt": {
+      "title": "Receipt",
+      "description": "Receipt upload metadata pointing to private server storage.",
+      "type": "object",
+      "properties": {
+        "receiptId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "orderId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "orderNumber": { "type": "string", "maxLength": 32 },
+        "userId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "fileName": { "type": "string", "minLength": 1, "maxLength": 256 },
+        "mimeType": { "type": "string", "enum": ["image/png", "image/jpeg", "image/webp", "application/pdf"] },
+        "fileSize": { "type": "integer" },
+        "status": { "type": "string", "enum": ["submitted", "verified", "rejected"] },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["receiptId", "orderId", "orderNumber", "userId", "fileName", "mimeType", "fileSize", "status", "createdAt"]
+    },
+    "ChatMessage": {
+      "title": "ChatMessage",
+      "description": "Real-time support chat message between a user and admin.",
+      "type": "object",
+      "properties": {
+        "chatUserId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "senderId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "senderRole": { "type": "string", "enum": ["user", "admin"] },
+        "senderName": { "type": "string", "minLength": 1, "maxLength": 64 },
+        "text": { "type": "string", "maxLength": 2000 },
+        "attachmentId": { "type": "string", "maxLength": 128 },
+        "attachmentName": { "type": "string", "maxLength": 256 },
+        "attachmentMime": { "type": "string", "maxLength": 64 },
+        "readByAdmin": { "type": "boolean" },
+        "readByUser": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["chatUserId", "senderId", "senderRole", "senderName", "text", "readByAdmin", "readByUser", "createdAt"]
+    },
+    "Notification": {
+      "title": "Notification",
+      "description": "User notification record.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "type": { "type": "string", "enum": ["order", "chat", "receipt", "bonus", "secret_gift", "promo"] },
+        "title": { "type": "string", "minLength": 1, "maxLength": 160 },
+        "body": { "type": "string", "minLength": 1, "maxLength": 500 },
+        "isMarketing": { "type": "boolean" },
+        "isRead": { "type": "boolean" },
+        "linkTab": { "type": "string", "maxLength": 40 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["userId", "type", "title", "body", "isMarketing", "isRead", "createdAt"]
+    },
+    "Review": {
+      "title": "Review",
+      "description": "Verified customer review linked to a completed order.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "orderId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "authorUsername": { "type": "string", "minLength": 2, "maxLength": 40 },
+        "authorAvatar": { "type": "string", "maxLength": 512 },
+        "rating": { "type": "integer" },
+        "text": { "type": "string", "minLength": 3, "maxLength": 1000 },
+        "imageId": { "type": "string", "maxLength": 128 },
+        "verifiedPurchase": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["userId", "orderId", "authorUsername", "rating", "text", "verifiedPurchase", "createdAt"]
+    },
+    "PromoCode": {
+      "title": "PromoCode",
+      "description": "Promotional discount or bonus Robux code, including paid user referral promo codes.",
+      "type": "object",
+      "properties": {
+        "code": { "type": "string", "minLength": 2, "maxLength": 32, "pattern": "^[A-Z0-9_\\-]+$" },
+        "discountPercent": { "type": "integer" },
+        "discountFixedUzs": { "type": "integer" },
+        "bonusRobux": { "type": "integer" },
+        "maxUses": { "type": "integer" },
+        "usedCount": { "type": "integer" },
+        "expiresAt": { "type": "string", "maxLength": 64 },
+        "isActive": { "type": "boolean" },
+        "creatorUid": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "creatorEmail": { "type": "string", "format": "email", "maxLength": 254 },
+        "creatorName": { "type": "string", "maxLength": 64 },
+        "minOrderRobux": { "type": "integer" },
+        "creationFeeUzs": { "type": "integer" },
+        "paymentMethod": { "type": "string", "enum": ["click", "payme", "paynet"] },
+        "paymentStatus": { "type": "string", "enum": ["free", "pending_payment", "under_review", "paid", "rejected"] },
+        "receiptId": { "type": "string", "maxLength": 128 },
+        "receiptFileName": { "type": "string", "maxLength": 256 },
+        "receiptMimeType": { "type": "string", "maxLength": 64 },
+        "creatorRewardPerUse": { "type": "integer" },
+        "creatorUsesCount": { "type": "integer" },
+        "creatorBalanceRobux": { "type": "integer" },
+        "creatorWithdrawnRobux": { "type": "integer" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["code", "discountPercent", "discountFixedUzs", "bonusRobux", "maxUses", "usedCount", "isActive", "createdAt", "updatedAt"]
+    },
+    "PromoWithdrawal": {
+      "title": "PromoWithdrawal",
+      "description": "Withdrawal request for Robux earned from referral promo code uses (unlocked on 3rd+ use).",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "userEmail": { "type": "string", "format": "email", "maxLength": 254 },
+        "promoCode": { "type": "string", "minLength": 2, "maxLength": 32, "pattern": "^[A-Z0-9_\\-]+$" },
+        "robloxUsername": { "type": "string", "minLength": 3, "maxLength": 32 },
+        "robloxUserId": { "type": "string", "minLength": 1, "maxLength": 32 },
+        "amountRobux": { "type": "integer" },
+        "status": { "type": "string", "enum": ["pending", "completed", "rejected"] },
+        "adminNote": { "type": "string", "maxLength": 500 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["userId", "userEmail", "promoCode", "robloxUsername", "robloxUserId", "amountRobux", "status", "createdAt", "updatedAt"]
+    },
+    "Promotion": {
+      "title": "Promotion",
+      "description": "Storewide promotion campaign configuration and real claim count.",
+      "type": "object",
+      "properties": {
+        "promoId": { "type": "string", "minLength": 1, "maxLength": 64, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "title": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "oldPriceUzs": { "type": "integer" },
+        "promoPriceUzs": { "type": "integer" },
+        "baseAmount": { "type": "integer" },
+        "bonusAmount": { "type": "integer" },
+        "minAmount": { "type": "integer" },
+        "maxClaims": { "type": "integer" },
+        "claimedCount": { "type": "integer" },
+        "expiresAt": { "type": "string", "maxLength": 64 },
+        "isActive": { "type": "boolean" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["promoId", "title", "oldPriceUzs", "promoPriceUzs", "baseAmount", "bonusAmount", "minAmount", "maxClaims", "claimedCount", "isActive", "updatedAt"]
+    },
+    "BonusRecord": {
+      "title": "BonusRecord",
+      "description": "Bonus Robux ledger entry for a user.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "type": { "type": "string", "enum": ["promo_100", "secret_100", "promo_code", "manual"] },
+        "amountRobux": { "type": "integer" },
+        "orderId": { "type": "string", "maxLength": 128 },
+        "description": { "type": "string", "maxLength": 240 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["userId", "type", "amountRobux", "description", "createdAt"]
+    },
+    "SiteSetting": {
+      "title": "SiteSetting",
+      "description": "Public store configuration, real database counters, and pricing formula bounds.",
+      "type": "object",
+      "properties": {
+        "registeredUsersCount": { "type": "integer" },
+        "completedOrdersCount": { "type": "integer" },
+        "minRobuxLimit": { "type": "integer" },
+        "maxRobuxLimit": { "type": "integer" },
+        "pricePer80": { "type": "integer" },
+        "rateLow": { "type": "integer" },
+        "rateHigh": { "type": "integer" },
+        "secretTargetUsers": { "type": "integer" },
+        "secretTargetOrders": { "type": "integer" },
+        "secretBonusRobux": { "type": "integer" },
+        "secretBonusUnlocked": { "type": "boolean" },
+        "adminOnline": { "type": "boolean" },
+        "demoMode": { "type": "boolean" },
+        "supportTelegram": { "type": "string", "maxLength": 64 },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "registeredUsersCount", "completedOrdersCount", "minRobuxLimit", "maxRobuxLimit",
+        "pricePer80", "rateLow", "rateHigh", "secretTargetUsers", "secretTargetOrders",
+        "secretBonusRobux", "secretBonusUnlocked", "adminOnline", "demoMode", "supportTelegram", "updatedAt"
+      ]
+    },
+    "AdminLog": {
+      "title": "AdminLog",
+      "description": "Immutable audit log of administrative actions.",
+      "type": "object",
+      "properties": {
+        "adminUid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "adminEmail": { "type": "string", "format": "email", "maxLength": 254 },
+        "action": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "targetType": { "type": "string", "maxLength": 64 },
+        "targetId": { "type": "string", "maxLength": 128 },
+        "details": { "type": "string", "maxLength": 500 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["adminUid", "adminEmail", "action", "targetType", "targetId", "details", "createdAt"]
+    }
+  },
+  "firestore": {
+    "/users/{uid}": {
+      "schema": { "$ref": "#/entities/UserRecord" },
+      "description": "Private user account records with PII (email). Readable only by owner or admin."
+    },
+    "/profiles/{uid}": {
+      "schema": { "$ref": "#/entities/UserProfile" },
+      "description": "User preferences, theme/language settings, and bonus flags."
+    },
+    "/orders/{orderId}": {
+      "schema": { "$ref": "#/entities/Order" },
+      "description": "Customer Robux orders and status timeline."
+    },
+    "/payments/{paymentId}": {
+      "schema": { "$ref": "#/entities/Payment" },
+      "description": "Payment records linked to orders."
+    },
+    "/receipts/{receiptId}": {
+      "schema": { "$ref": "#/entities/Receipt" },
+      "description": "Metadata for privately stored payment receipts."
+    },
+    "/messages/{messageId}": {
+      "schema": { "$ref": "#/entities/ChatMessage" },
+      "description": "Real-time support chat messages partitioned by chatUserId."
+    },
+    "/notifications/{notificationId}": {
+      "schema": { "$ref": "#/entities/Notification" },
+      "description": "User notifications for order updates, chat, and secret gift unlocks."
+    },
+    "/reviews/{reviewId}": {
+      "schema": { "$ref": "#/entities/Review" },
+      "description": "Public verified customer reviews tied to completed orders."
+    },
+    "/promo_codes/{code}": {
+      "schema": { "$ref": "#/entities/PromoCode" },
+      "description": "Active, historical, and user-created referral promo codes."
+    },
+    "/promo_withdrawals/{withdrawalId}": {
+      "schema": { "$ref": "#/entities/PromoWithdrawal" },
+      "description": "Creator withdrawal requests for Robux earned from promo code friend uses."
+    },
+    "/promotions/{promoId}": {
+      "schema": { "$ref": "#/entities/Promotion" },
+      "description": "Storewide promotion campaigns such as +100 Robux."
+    },
+    "/bonuses/{bonusId}": {
+      "schema": { "$ref": "#/entities/BonusRecord" },
+      "description": "Bonus Robux claims per user."
+    },
+    "/site_settings/{settingId}": {
+      "schema": { "$ref": "#/entities/SiteSetting" },
+      "description": "Global site configuration and payment config."
+    },
+    "/admin_logs/{logId}": {
+      "schema": { "$ref": "#/entities/AdminLog" },
+      "description": "Immutable administrative audit logs."
+    }
+  }
+}

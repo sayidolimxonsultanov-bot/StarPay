@@ -1,0 +1,673 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // 1. Global Safety Net (Default Deny)
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // 2. Hardened Global Helpers
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+    function incoming() {
+      return request.resource.data;
+    }
+    function existing() {
+      return resource.data;
+    }
+    function isSignedIn() {
+      return request.auth != null;
+    }
+    function isVerified() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+    function isOwner(uid) {
+      return isSignedIn() && request.auth.uid == uid;
+    }
+    function isAdminToken() {
+      return isVerified() && request.auth.token.email == 'sayidolimxon.sultanov@gmail.com';
+    }
+    function isAdmin() {
+      return isAdminToken() || (isVerified() && exists(/databases/$(database)/documents/admins/$(request.auth.uid)));
+    }
+
+    // 3. Entity Validation Blueprints
+    function isValidUserRecord(data) {
+      return data.keys().hasAll(['uid', 'email', 'emailVerified', 'username', 'authProvider', 'role', 'createdAt', 'lastLoginAt'])
+        && data.keys().hasOnly(['uid', 'email', 'emailVerified', 'username', 'authProvider', 'role', 'rememberMe', 'createdAt', 'lastLoginAt'])
+        && isValidId(data.uid)
+        && data.email is string && data.email.size() >= 3 && data.email.size() <= 254
+        && data.emailVerified is bool
+        && data.username is string && data.username.size() >= 2 && data.username.size() <= 40
+        && data.authProvider in ['google', 'email', 'roblox']
+        && data.role in ['user', 'admin']
+        && (!('rememberMe' in data) || data.rememberMe is bool)
+        && data.createdAt is timestamp
+        && data.lastLoginAt is timestamp;
+    }
+
+    function isValidProfile(data) {
+      return data.keys().hasAll(['uid', 'username', 'language', 'theme', 'marketingNotifications', 'promo100Claimed', 'secretBonusClaimed', 'updatedAt'])
+        && data.keys().hasOnly(['uid', 'username', 'avatarUrl', 'language', 'theme', 'marketingNotifications', 'robloxUsername', 'robloxUserId', 'promo100Claimed', 'secretBonusClaimed', 'updatedAt'])
+        && isValidId(data.uid)
+        && data.username is string && data.username.size() >= 2 && data.username.size() <= 40
+        && (!('avatarUrl' in data) || (data.avatarUrl is string && data.avatarUrl.size() <= 512))
+        && data.language in ['ru', 'uz', 'en']
+        && data.theme in ['dark', 'light']
+        && data.marketingNotifications is bool
+        && (!('robloxUsername' in data) || (data.robloxUsername is string && data.robloxUsername.size() <= 40))
+        && (!('robloxUserId' in data) || (data.robloxUserId is string && data.robloxUserId.size() <= 32))
+        && data.promo100Claimed is bool
+        && data.secretBonusClaimed is bool
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidOrder(data) {
+      return data.keys().hasAll([
+        'orderNumber', 'userId', 'userEmail', 'robloxUsername', 'robloxUserId',
+        'robuxAmount', 'bonusRobux', 'promoBonusRobux', 'totalRobux',
+        'basePriceUzs', 'discountUzs', 'totalPriceUzs', 'paymentMethod', 'status',
+        'createdAt', 'updatedAt'
+      ])
+      && data.keys().hasOnly([
+        'orderNumber', 'userId', 'userEmail', 'robloxUsername', 'robloxUserId',
+        'robloxDisplayName', 'robloxAvatar', 'robuxAmount', 'bonusRobux', 'promoBonusRobux', 'totalRobux',
+        'basePriceUzs', 'discountUzs', 'totalPriceUzs', 'promoCode', 'referralRewarded', 'paymentMethod', 'status',
+        'receiptId', 'receiptFileName', 'receiptMimeType', 'adminNote', 'createdAt', 'updatedAt'
+      ])
+      && data.orderNumber is string && data.orderNumber.size() >= 4 && data.orderNumber.size() <= 32
+      && isValidId(data.userId)
+      && data.userEmail is string && data.userEmail.size() >= 3 && data.userEmail.size() <= 254
+      && data.robloxUsername is string && data.robloxUsername.size() >= 3 && data.robloxUsername.size() <= 32
+      && data.robloxUserId is string && data.robloxUserId.size() >= 1 && data.robloxUserId.size() <= 32
+      && (!('robloxDisplayName' in data) || (data.robloxDisplayName is string && data.robloxDisplayName.size() <= 64))
+      && (!('robloxAvatar' in data) || (data.robloxAvatar is string && data.robloxAvatar.size() <= 512))
+      && data.robuxAmount is int && data.robuxAmount >= 40 && data.robuxAmount <= 1000000
+      && data.bonusRobux is int && data.bonusRobux >= 0 && data.bonusRobux <= 100000
+      && data.promoBonusRobux is int && data.promoBonusRobux >= 0 && data.promoBonusRobux <= 100000
+      && data.totalRobux is int && data.totalRobux >= 40 && data.totalRobux <= 1200000
+      && data.basePriceUzs is int && data.basePriceUzs >= 0
+      && data.discountUzs is int && data.discountUzs >= 0
+      && data.totalPriceUzs is int && data.totalPriceUzs >= 0
+      && (!('promoCode' in data) || (data.promoCode is string && data.promoCode.size() <= 32))
+      && (!('referralRewarded' in data) || data.referralRewarded is bool)
+      && data.paymentMethod in ['click', 'payme', 'paynet']
+      && data.status in ['pending_payment', 'receipt_sent', 'under_review', 'payment_confirmed', 'processing', 'completed', 'rejected']
+      && (!('receiptId' in data) || (data.receiptId is string && data.receiptId.size() <= 128))
+      && (!('receiptFileName' in data) || (data.receiptFileName is string && data.receiptFileName.size() <= 256))
+      && (!('receiptMimeType' in data) || (data.receiptMimeType is string && data.receiptMimeType.size() <= 64))
+      && (!('adminNote' in data) || (data.adminNote is string && data.adminNote.size() <= 500))
+      && data.createdAt is timestamp
+      && data.updatedAt is timestamp;
+    }
+
+    function isValidPayment(data) {
+      return data.keys().hasAll(['orderId', 'orderNumber', 'userId', 'method', 'amountUzs', 'status', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['orderId', 'orderNumber', 'userId', 'method', 'amountUzs', 'status', 'createdAt', 'updatedAt'])
+        && isValidId(data.orderId)
+        && data.orderNumber is string && data.orderNumber.size() >= 4 && data.orderNumber.size() <= 32
+        && isValidId(data.userId)
+        && data.method in ['click', 'payme', 'paynet']
+        && data.amountUzs is int && data.amountUzs >= 0
+        && data.status in ['pending', 'submitted', 'confirmed', 'rejected']
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidReceipt(data) {
+      return data.keys().hasAll(['receiptId', 'orderId', 'orderNumber', 'userId', 'fileName', 'mimeType', 'fileSize', 'status', 'createdAt'])
+        && data.keys().hasOnly(['receiptId', 'orderId', 'orderNumber', 'userId', 'fileName', 'mimeType', 'fileSize', 'status', 'createdAt'])
+        && isValidId(data.receiptId)
+        && isValidId(data.orderId)
+        && data.orderNumber is string && data.orderNumber.size() >= 4 && data.orderNumber.size() <= 32
+        && isValidId(data.userId)
+        && data.fileName is string && data.fileName.size() >= 1 && data.fileName.size() <= 256
+        && data.mimeType in ['image/png', 'image/jpeg', 'image/webp', 'application/pdf']
+        && data.fileSize is int && data.fileSize > 0 && data.fileSize <= 10485760
+        && data.status in ['submitted', 'verified', 'rejected']
+        && data.createdAt is timestamp;
+    }
+
+    function isValidChatMessage(data) {
+      return data.keys().hasAll(['chatUserId', 'senderId', 'senderRole', 'senderName', 'text', 'readByAdmin', 'readByUser', 'createdAt'])
+        && data.keys().hasOnly(['chatUserId', 'senderId', 'senderRole', 'senderName', 'text', 'attachmentId', 'attachmentName', 'attachmentMime', 'readByAdmin', 'readByUser', 'createdAt'])
+        && isValidId(data.chatUserId)
+        && isValidId(data.senderId)
+        && data.senderRole in ['user', 'admin']
+        && data.senderName is string && data.senderName.size() >= 1 && data.senderName.size() <= 64
+        && data.text is string && data.text.size() <= 2000
+        && (!('attachmentId' in data) || (data.attachmentId is string && data.attachmentId.size() <= 128))
+        && (!('attachmentName' in data) || (data.attachmentName is string && data.attachmentName.size() <= 256))
+        && (!('attachmentMime' in data) || (data.attachmentMime is string && data.attachmentMime.size() <= 64))
+        && data.readByAdmin is bool
+        && data.readByUser is bool
+        && data.createdAt is timestamp;
+    }
+
+    function isValidNotification(data) {
+      return data.keys().hasAll(['userId', 'type', 'title', 'body', 'isMarketing', 'isRead', 'createdAt'])
+        && data.keys().hasOnly(['userId', 'type', 'title', 'body', 'isMarketing', 'isRead', 'linkTab', 'createdAt'])
+        && isValidId(data.userId)
+        && data.type in ['order', 'chat', 'receipt', 'bonus', 'secret_gift', 'promo']
+        && data.title is string && data.title.size() >= 1 && data.title.size() <= 160
+        && data.body is string && data.body.size() >= 1 && data.body.size() <= 500
+        && data.isMarketing is bool
+        && data.isRead is bool
+        && (!('linkTab' in data) || (data.linkTab is string && data.linkTab.size() <= 40))
+        && data.createdAt is timestamp;
+    }
+
+    function isValidReview(data) {
+      return data.keys().hasAll(['userId', 'orderId', 'authorUsername', 'rating', 'text', 'verifiedPurchase', 'createdAt'])
+        && data.keys().hasOnly(['userId', 'orderId', 'authorUsername', 'authorAvatar', 'rating', 'text', 'imageId', 'verifiedPurchase', 'createdAt'])
+        && isValidId(data.userId)
+        && isValidId(data.orderId)
+        && data.authorUsername is string && data.authorUsername.size() >= 2 && data.authorUsername.size() <= 40
+        && (!('authorAvatar' in data) || (data.authorAvatar is string && data.authorAvatar.size() <= 512))
+        && data.rating is int && data.rating >= 1 && data.rating <= 5
+        && data.text is string && data.text.size() >= 3 && data.text.size() <= 1000
+        && (!('imageId' in data) || (data.imageId is string && data.imageId.size() <= 128))
+        && data.verifiedPurchase is bool
+        && data.createdAt is timestamp;
+    }
+
+    function isValidReferralDiscountForMin(minRobux, pct) {
+      return (minRobux >= 40 && minRobux < 160 && pct == 3)
+        || (minRobux >= 160 && minRobux < 400 && pct == 5)
+        || (minRobux >= 400 && minRobux < 800 && pct == 7)
+        || (minRobux >= 800 && minRobux < 1500 && pct == 10)
+        || (minRobux >= 1500 && pct == 12);
+    }
+
+    function isValidPromoCode(data) {
+      return data.keys().hasAll(['code', 'discountPercent', 'discountFixedUzs', 'bonusRobux', 'maxUses', 'usedCount', 'isActive', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly([
+          'code', 'discountPercent', 'discountFixedUzs', 'bonusRobux', 'maxUses', 'usedCount', 'expiresAt', 'isActive',
+          'creatorUid', 'creatorEmail', 'creatorName', 'minOrderRobux', 'creationFeeUzs', 'paymentMethod', 'paymentStatus',
+          'receiptId', 'receiptFileName', 'receiptMimeType', 'creatorRewardPerUse', 'creatorUsesCount',
+          'creatorBalanceRobux', 'creatorWithdrawnRobux', 'createdAt', 'updatedAt'
+        ])
+        && data.code is string && data.code.size() >= 2 && data.code.size() <= 32 && data.code.matches('^[A-Z0-9_\\-]+$')
+        && data.discountPercent is int && data.discountPercent >= 0 && data.discountPercent <= 90
+        && data.discountFixedUzs is int && data.discountFixedUzs >= 0 && data.discountFixedUzs <= 10000000
+        && data.bonusRobux is int && data.bonusRobux >= 0 && data.bonusRobux <= 100000
+        && data.maxUses is int && data.maxUses >= 1 && data.maxUses <= 1000000
+        && data.usedCount is int && data.usedCount >= 0
+        && (!('expiresAt' in data) || (data.expiresAt is string && data.expiresAt.size() <= 64))
+        && data.isActive is bool
+        && (!('creatorUid' in data) || isValidId(data.creatorUid))
+        && (!('creatorEmail' in data) || (data.creatorEmail is string && data.creatorEmail.size() >= 3 && data.creatorEmail.size() <= 254))
+        && (!('creatorName' in data) || (data.creatorName is string && data.creatorName.size() >= 1 && data.creatorName.size() <= 64))
+        && (!('minOrderRobux' in data) || (data.minOrderRobux is int && data.minOrderRobux >= 0 && data.minOrderRobux <= 1000000))
+        && (!('creationFeeUzs' in data) || (data.creationFeeUzs is int && data.creationFeeUzs >= 0 && data.creationFeeUzs <= 1000000))
+        && (!('paymentMethod' in data) || (data.paymentMethod in ['click', 'payme', 'paynet']))
+        && (!('paymentStatus' in data) || (data.paymentStatus in ['free', 'pending_payment', 'under_review', 'paid', 'rejected']))
+        && (!('receiptId' in data) || (data.receiptId is string && data.receiptId.size() <= 128))
+        && (!('receiptFileName' in data) || (data.receiptFileName is string && data.receiptFileName.size() <= 256))
+        && (!('receiptMimeType' in data) || (data.receiptMimeType is string && data.receiptMimeType.size() <= 64))
+        && (!('creatorRewardPerUse' in data) || (data.creatorRewardPerUse is int && data.creatorRewardPerUse >= 0 && data.creatorRewardPerUse <= 1000))
+        && (!('creatorUsesCount' in data) || (data.creatorUsesCount is int && data.creatorUsesCount >= 0 && data.creatorUsesCount <= 1000000))
+        && (!('creatorBalanceRobux' in data) || (data.creatorBalanceRobux is int && data.creatorBalanceRobux >= 0 && data.creatorBalanceRobux <= 10000000))
+        && (!('creatorWithdrawnRobux' in data) || (data.creatorWithdrawnRobux is int && data.creatorWithdrawnRobux >= 0 && data.creatorWithdrawnRobux <= 10000000))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidPromoWithdrawal(data) {
+      return data.keys().hasAll(['userId', 'userEmail', 'promoCode', 'robloxUsername', 'robloxUserId', 'amountRobux', 'status', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['userId', 'userEmail', 'promoCode', 'robloxUsername', 'robloxUserId', 'amountRobux', 'status', 'adminNote', 'createdAt', 'updatedAt'])
+        && isValidId(data.userId)
+        && data.userEmail is string && data.userEmail.size() >= 3 && data.userEmail.size() <= 254
+        && isValidId(data.promoCode)
+        && data.robloxUsername is string && data.robloxUsername.size() >= 3 && data.robloxUsername.size() <= 32
+        && data.robloxUserId is string && data.robloxUserId.size() >= 1 && data.robloxUserId.size() <= 32
+        && data.amountRobux is int && data.amountRobux >= 10 && data.amountRobux <= 1000000
+        && data.status in ['pending', 'completed', 'rejected']
+        && (!('adminNote' in data) || (data.adminNote is string && data.adminNote.size() <= 500))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidPromotion(data) {
+      return data.keys().hasAll(['promoId', 'title', 'oldPriceUzs', 'promoPriceUzs', 'baseAmount', 'bonusAmount', 'minAmount', 'maxClaims', 'claimedCount', 'isActive', 'updatedAt'])
+        && data.keys().hasOnly(['promoId', 'title', 'oldPriceUzs', 'promoPriceUzs', 'baseAmount', 'bonusAmount', 'minAmount', 'maxClaims', 'claimedCount', 'expiresAt', 'isActive', 'updatedAt'])
+        && isValidId(data.promoId)
+        && data.title is string && data.title.size() >= 1 && data.title.size() <= 120
+        && data.oldPriceUzs is int && data.oldPriceUzs >= 0
+        && data.promoPriceUzs is int && data.promoPriceUzs >= 0
+        && data.baseAmount is int && data.baseAmount >= 40
+        && data.bonusAmount is int && data.bonusAmount >= 0
+        && data.minAmount is int && data.minAmount >= 40
+        && data.maxClaims is int && data.maxClaims >= 1
+        && data.claimedCount is int && data.claimedCount >= 0
+        && (!('expiresAt' in data) || (data.expiresAt is string && data.expiresAt.size() <= 64))
+        && data.isActive is bool
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidBonus(data) {
+      return data.keys().hasAll(['userId', 'type', 'amountRobux', 'description', 'createdAt'])
+        && data.keys().hasOnly(['userId', 'type', 'amountRobux', 'orderId', 'description', 'createdAt'])
+        && isValidId(data.userId)
+        && data.type in ['promo_100', 'secret_100', 'promo_code', 'manual']
+        && data.amountRobux is int && data.amountRobux >= 1 && data.amountRobux <= 100000
+        && (!('orderId' in data) || (data.orderId is string && data.orderId.size() <= 128))
+        && data.description is string && data.description.size() >= 1 && data.description.size() <= 240
+        && data.createdAt is timestamp;
+    }
+
+    function isValidSiteSettings(data) {
+      return data.keys().hasAll([
+        'registeredUsersCount', 'completedOrdersCount', 'minRobuxLimit', 'maxRobuxLimit',
+        'pricePer80', 'rateLow', 'rateHigh', 'secretTargetUsers', 'secretTargetOrders',
+        'secretBonusRobux', 'secretBonusUnlocked', 'adminOnline', 'demoMode', 'supportTelegram', 'updatedAt'
+      ])
+      && data.keys().hasOnly([
+        'registeredUsersCount', 'completedOrdersCount', 'minRobuxLimit', 'maxRobuxLimit',
+        'pricePer80', 'rateLow', 'rateHigh', 'secretTargetUsers', 'secretTargetOrders',
+        'secretBonusRobux', 'secretBonusUnlocked', 'adminOnline', 'demoMode', 'supportTelegram', 'updatedAt'
+      ])
+      && data.registeredUsersCount is int && data.registeredUsersCount >= 0
+      && data.completedOrdersCount is int && data.completedOrdersCount >= 0
+      && data.minRobuxLimit is int && data.minRobuxLimit >= 1 && data.minRobuxLimit <= 1000
+      && data.maxRobuxLimit is int && data.maxRobuxLimit >= 40 && data.maxRobuxLimit <= 1000000
+      && data.pricePer80 is int && data.pricePer80 >= 1000
+      && data.rateLow is int && data.rateLow >= 10
+      && data.rateHigh is int && data.rateHigh >= 10
+      && data.secretTargetUsers is int && data.secretTargetUsers >= 1
+      && data.secretTargetOrders is int && data.secretTargetOrders >= 1
+      && data.secretBonusRobux is int && data.secretBonusRobux >= 0
+      && data.secretBonusUnlocked is bool
+      && data.adminOnline is bool
+      && data.demoMode is bool
+      && data.supportTelegram is string && data.supportTelegram.size() <= 64
+      && data.updatedAt is timestamp;
+    }
+
+    function isValidPaymentConfig(data) {
+      return data.keys().hasAll(['paymentCardNumber', 'paymentPhone', 'paymentHolderName', 'supportTelegram', 'updatedAt'])
+        && data.keys().hasOnly(['paymentCardNumber', 'paymentPhone', 'paymentHolderName', 'supportTelegram', 'updatedAt'])
+        && data.paymentCardNumber is string && data.paymentCardNumber.size() <= 64
+        && data.paymentPhone is string && data.paymentPhone.size() <= 64
+        && data.paymentHolderName is string && data.paymentHolderName.size() <= 64
+        && data.supportTelegram is string && data.supportTelegram.size() <= 64
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidAdminLog(data) {
+      return data.keys().hasAll(['adminUid', 'adminEmail', 'action', 'targetType', 'targetId', 'details', 'createdAt'])
+        && data.keys().hasOnly(['adminUid', 'adminEmail', 'action', 'targetType', 'targetId', 'details', 'createdAt'])
+        && isValidId(data.adminUid)
+        && data.adminEmail is string && data.adminEmail.size() >= 3 && data.adminEmail.size() <= 254
+        && data.action is string && data.action.size() >= 1 && data.action.size() <= 120
+        && data.targetType is string && data.targetType.size() <= 64
+        && data.targetId is string && data.targetId.size() <= 128
+        && data.details is string && data.details.size() <= 500
+        && data.createdAt is timestamp;
+    }
+
+    function isValidPresence(data) {
+      return data.keys().hasAll(['online', 'adminName', 'lastSeen'])
+        && data.keys().hasOnly(['online', 'adminName', 'lastSeen'])
+        && data.online is bool
+        && data.adminName is string && data.adminName.size() >= 1 && data.adminName.size() <= 64
+        && data.lastSeen is timestamp;
+    }
+
+    // 4. Collection Rules
+
+    match /admins/{uid} {
+      allow get: if isValidId(uid) && (isOwner(uid) || isAdmin());
+      allow list: if isAdminToken();
+      allow write: if false;
+    }
+
+    match /users/{uid} {
+      allow get: if isValidId(uid) && (isOwner(uid) || isAdmin());
+      allow list: if isAdminToken();
+      allow create: if isValidId(uid)
+        && isOwner(uid)
+        && isValidUserRecord(incoming())
+        && incoming().uid == uid
+        && incoming().role == 'user'
+        && incoming().createdAt == request.time
+        && incoming().lastLoginAt == request.time;
+      allow update: if isValidId(uid)
+        && isValidUserRecord(incoming())
+        && incoming().uid == existing().uid
+        && incoming().createdAt == existing().createdAt
+        && incoming().lastLoginAt == request.time
+        && (
+          isAdmin() || (
+            isOwner(uid)
+            && incoming().role == existing().role
+            && incoming().diff(existing()).affectedKeys().hasOnly(['username', 'emailVerified', 'rememberMe', 'lastLoginAt'])
+          )
+        );
+      allow delete: if false;
+    }
+
+    match /profiles/{uid} {
+      allow get: if isValidId(uid) && (isOwner(uid) || isAdmin());
+      allow list: if isAdminToken();
+      allow create: if isValidId(uid)
+        && isOwner(uid)
+        && isValidProfile(incoming())
+        && incoming().uid == uid
+        && incoming().promo100Claimed == false
+        && incoming().secretBonusClaimed == false
+        && incoming().updatedAt == request.time;
+      allow update: if isValidId(uid)
+        && isValidProfile(incoming())
+        && incoming().uid == existing().uid
+        && incoming().updatedAt == request.time
+        && (
+          isAdmin() || (
+            isOwner(uid) && (
+              incoming().diff(existing()).affectedKeys().hasOnly(['username', 'avatarUrl', 'language', 'theme', 'marketingNotifications', 'robloxUsername', 'robloxUserId', 'updatedAt']) ||
+              (incoming().promo100Claimed == true && existing().promo100Claimed == false && incoming().diff(existing()).affectedKeys().hasOnly(['promo100Claimed', 'updatedAt'])) ||
+              (incoming().secretBonusClaimed == true && existing().secretBonusClaimed == false && incoming().diff(existing()).affectedKeys().hasOnly(['secretBonusClaimed', 'updatedAt']))
+            )
+          )
+        );
+      allow delete: if false;
+    }
+
+    match /orders/{orderId} {
+      allow get: if isValidId(orderId) && isSignedIn() && (existing().userId == request.auth.uid || isAdmin());
+      allow list: if isSignedIn() && (resource.data.userId == request.auth.uid || isAdminToken());
+      allow create: if isValidId(orderId)
+        && isSignedIn()
+        && isValidOrder(incoming())
+        && incoming().userId == request.auth.uid
+        && incoming().status == 'pending_payment'
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isValidId(orderId)
+        && isSignedIn()
+        && isValidOrder(incoming())
+        && incoming().userId == existing().userId
+        && incoming().orderNumber == existing().orderNumber
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          isAdmin() || (
+            existing().userId == request.auth.uid
+            && !(existing().status in ['completed', 'rejected'])
+            && (
+              (existing().status == 'pending_payment' && incoming().status == 'receipt_sent' && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'receiptId', 'receiptFileName', 'receiptMimeType', 'updatedAt'])) ||
+              (existing().status == 'pending_payment' && incoming().status == 'pending_payment' && incoming().diff(existing()).affectedKeys().hasOnly(['paymentMethod', 'updatedAt']))
+            )
+          )
+        );
+      allow delete: if false;
+    }
+
+    match /payments/{paymentId} {
+      allow get: if isValidId(paymentId) && isSignedIn() && (existing().userId == request.auth.uid || isAdmin());
+      allow list: if isSignedIn() && (resource.data.userId == request.auth.uid || isAdminToken());
+      allow create: if isValidId(paymentId)
+        && isSignedIn()
+        && isValidPayment(incoming())
+        && incoming().userId == request.auth.uid
+        && incoming().status == 'pending'
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && exists(/databases/$(database)/documents/orders/$(incoming().orderId));
+      allow update: if isValidId(paymentId)
+        && isValidPayment(incoming())
+        && incoming().userId == existing().userId
+        && incoming().orderId == existing().orderId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          isAdmin() || (
+            existing().userId == request.auth.uid
+            && existing().status == 'pending'
+            && incoming().status == 'submitted'
+            && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt'])
+          )
+        );
+      allow delete: if false;
+    }
+
+    match /receipts/{receiptId} {
+      allow get: if isValidId(receiptId) && isSignedIn() && (existing().userId == request.auth.uid || isAdmin());
+      allow list: if isSignedIn() && (resource.data.userId == request.auth.uid || isAdminToken());
+      allow create: if isValidId(receiptId)
+        && isSignedIn()
+        && isValidReceipt(incoming())
+        && incoming().userId == request.auth.uid
+        && incoming().receiptId == receiptId
+        && incoming().status == 'submitted'
+        && incoming().createdAt == request.time
+        && exists(/databases/$(database)/documents/orders/$(incoming().orderId));
+      allow update: if isValidId(receiptId)
+        && isAdmin()
+        && isValidReceipt(incoming())
+        && incoming().userId == existing().userId
+        && incoming().orderId == existing().orderId
+        && incoming().createdAt == existing().createdAt
+        && incoming().diff(existing()).affectedKeys().hasOnly(['status']);
+      allow delete: if false;
+    }
+
+    match /messages/{messageId} {
+      allow get: if isValidId(messageId) && isSignedIn() && (existing().chatUserId == request.auth.uid || isAdmin());
+      allow list: if isSignedIn() && (resource.data.chatUserId == request.auth.uid || isAdminToken());
+      allow create: if isValidId(messageId)
+        && isSignedIn()
+        && isValidChatMessage(incoming())
+        && incoming().senderId == request.auth.uid
+        && incoming().createdAt == request.time
+        && (
+          (isAdmin() && incoming().senderRole == 'admin') ||
+          (incoming().chatUserId == request.auth.uid && incoming().senderRole == 'user')
+        );
+      allow update: if isValidId(messageId)
+        && isSignedIn()
+        && isValidChatMessage(incoming())
+        && incoming().chatUserId == existing().chatUserId
+        && incoming().senderId == existing().senderId
+        && incoming().createdAt == existing().createdAt
+        && (
+          isAdmin() ||
+          (existing().chatUserId == request.auth.uid && incoming().diff(existing()).affectedKeys().hasOnly(['readByUser']))
+        );
+      allow delete: if false;
+    }
+
+    match /notifications/{notificationId} {
+      allow get: if isValidId(notificationId) && isSignedIn() && (existing().userId == request.auth.uid || isAdmin());
+      allow list: if isSignedIn() && (resource.data.userId == request.auth.uid || isAdminToken());
+      allow create: if isValidId(notificationId)
+        && isSignedIn()
+        && isValidNotification(incoming())
+        && incoming().createdAt == request.time
+        && (incoming().userId == request.auth.uid || isAdmin());
+      allow update: if isValidId(notificationId)
+        && isSignedIn()
+        && isValidNotification(incoming())
+        && incoming().userId == existing().userId
+        && incoming().createdAt == existing().createdAt
+        && (
+          isAdmin() ||
+          (existing().userId == request.auth.uid && incoming().diff(existing()).affectedKeys().hasOnly(['isRead']))
+        );
+      allow delete: if isValidId(notificationId) && isSignedIn() && (existing().userId == request.auth.uid || isAdmin());
+    }
+
+    match /reviews/{reviewId} {
+      allow get, list: if true;
+      allow create: if isValidId(reviewId)
+        && isSignedIn()
+        && isValidReview(incoming())
+        && incoming().userId == request.auth.uid
+        && incoming().verifiedPurchase == true
+        && incoming().createdAt == request.time
+        && exists(/databases/$(database)/documents/orders/$(incoming().orderId))
+        && get(/databases/$(database)/documents/orders/$(incoming().orderId)).data.userId == request.auth.uid
+        && get(/databases/$(database)/documents/orders/$(incoming().orderId)).data.status == 'completed';
+      allow update: if isValidId(reviewId) && isAdmin() && isValidReview(incoming()) && incoming().createdAt == existing().createdAt;
+      allow delete: if isValidId(reviewId) && isAdmin();
+    }
+
+    match /promo_codes/{code} {
+      allow get: if isValidId(code) && isSignedIn();
+      allow list: if isAdminToken() || (isSignedIn() && resource.data.creatorUid == request.auth.uid);
+      allow create: if isValidId(code)
+        && isSignedIn()
+        && isValidPromoCode(incoming())
+        && incoming().code == code
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && (
+          isAdmin() || (
+            incoming().creatorUid == request.auth.uid
+            && incoming().isActive == false
+            && incoming().paymentStatus == 'pending_payment'
+            && incoming().creationFeeUzs == 5000
+            && incoming().paymentMethod in ['click', 'payme', 'paynet']
+            && incoming().discountFixedUzs == 0
+            && incoming().bonusRobux == 0
+            && incoming().usedCount == 0
+            && incoming().creatorUsesCount == 0
+            && incoming().creatorRewardPerUse == 10
+            && incoming().creatorBalanceRobux == 0
+            && incoming().creatorWithdrawnRobux == 0
+            && incoming().minOrderRobux >= 40
+            && isValidReferralDiscountForMin(incoming().minOrderRobux, incoming().discountPercent)
+          )
+        );
+      allow update: if isValidId(code)
+        && isSignedIn()
+        && isValidPromoCode(incoming())
+        && incoming().code == existing().code
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          isAdmin() || (
+            existing().isActive == true
+            && existing().usedCount < existing().maxUses
+            && (!('creatorUid' in existing()) || existing().creatorUid != request.auth.uid)
+            && incoming().usedCount == existing().usedCount + 1
+            && incoming().diff(existing()).affectedKeys().hasOnly(['usedCount', 'updatedAt'])
+          ) || (
+            'creatorUid' in existing()
+            && existing().creatorUid == request.auth.uid
+            && existing().paymentStatus == 'pending_payment'
+            && incoming().paymentStatus == 'under_review'
+            && incoming().isActive == false
+            && incoming().diff(existing()).affectedKeys().hasOnly(['receiptId', 'receiptFileName', 'receiptMimeType', 'paymentStatus', 'updatedAt'])
+          ) || (
+            'creatorUid' in existing()
+            && existing().creatorUid == request.auth.uid
+            && existing().creatorUsesCount >= 3
+            && existing().creatorBalanceRobux >= 10
+            && incoming().creatorBalanceRobux == 0
+            && incoming().creatorWithdrawnRobux == existing().creatorWithdrawnRobux + existing().creatorBalanceRobux
+            && incoming().diff(existing()).affectedKeys().hasOnly(['creatorBalanceRobux', 'creatorWithdrawnRobux', 'updatedAt'])
+          )
+        );
+      allow delete: if isValidId(code) && isAdmin();
+    }
+
+    match /promo_withdrawals/{withdrawalId} {
+      allow get: if isValidId(withdrawalId) && isSignedIn() && (existing().userId == request.auth.uid || isAdmin());
+      allow list: if isSignedIn() && (resource.data.userId == request.auth.uid || isAdminToken());
+      allow create: if isValidId(withdrawalId)
+        && isSignedIn()
+        && isValidPromoWithdrawal(incoming())
+        && incoming().userId == request.auth.uid
+        && incoming().status == 'pending'
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && exists(/databases/$(database)/documents/promo_codes/$(incoming().promoCode))
+        && get(/databases/$(database)/documents/promo_codes/$(incoming().promoCode)).data.creatorUid == request.auth.uid
+        && get(/databases/$(database)/documents/promo_codes/$(incoming().promoCode)).data.creatorUsesCount >= 3
+        && get(/databases/$(database)/documents/promo_codes/$(incoming().promoCode)).data.creatorBalanceRobux == incoming().amountRobux
+        && getAfter(/databases/$(database)/documents/promo_codes/$(incoming().promoCode)).data.creatorBalanceRobux == 0;
+      allow update: if isValidId(withdrawalId)
+        && isAdmin()
+        && isValidPromoWithdrawal(incoming())
+        && incoming().userId == existing().userId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time;
+      allow delete: if false;
+    }
+
+    match /promotions/{promoId} {
+      allow get, list: if true;
+      allow create: if isValidId(promoId)
+        && isAdmin()
+        && isValidPromotion(incoming())
+        && incoming().promoId == promoId
+        && incoming().updatedAt == request.time;
+      allow update: if isValidId(promoId)
+        && isSignedIn()
+        && isValidPromotion(incoming())
+        && incoming().promoId == existing().promoId
+        && incoming().updatedAt == request.time
+        && (
+          isAdmin() || (
+            existing().isActive == true
+            && incoming().isActive == existing().isActive
+            && incoming().claimedCount == existing().claimedCount + 1
+            && incoming().diff(existing()).affectedKeys().hasOnly(['claimedCount', 'updatedAt'])
+          )
+        );
+      allow delete: if isValidId(promoId) && isAdmin();
+    }
+
+    match /bonuses/{bonusId} {
+      allow get: if isValidId(bonusId) && isSignedIn() && (existing().userId == request.auth.uid || isAdmin());
+      allow list: if isSignedIn() && (resource.data.userId == request.auth.uid || isAdminToken());
+      allow create: if isValidId(bonusId)
+        && isSignedIn()
+        && isValidBonus(incoming())
+        && (incoming().userId == request.auth.uid || isAdmin())
+        && incoming().createdAt == request.time;
+      allow update, delete: if false;
+    }
+
+    match /site_settings/{settingId} {
+      allow get: if isValidId(settingId) && (settingId == 'public' || isSignedIn());
+      allow list: if isAdminToken();
+      allow create: if isValidId(settingId) && (
+        (settingId == 'public' && isSignedIn() && isValidSiteSettings(incoming()) && incoming().updatedAt == request.time) ||
+        (settingId == 'payment_config' && isAdmin() && isValidPaymentConfig(incoming()) && incoming().updatedAt == request.time)
+      );
+      allow update: if isValidId(settingId) && (
+        (settingId == 'public' && isAdmin() && isValidSiteSettings(incoming()) && incoming().updatedAt == request.time) ||
+        (settingId == 'payment_config' && isAdmin() && isValidPaymentConfig(incoming()) && incoming().updatedAt == request.time) ||
+        (
+          settingId == 'public'
+          && isSignedIn()
+          && isValidSiteSettings(incoming())
+          && incoming().updatedAt == request.time
+          && incoming().registeredUsersCount == existing().registeredUsersCount + 1
+          && incoming().diff(existing()).affectedKeys().hasOnly(['registeredUsersCount', 'secretBonusUnlocked', 'updatedAt'])
+        )
+      );
+      allow delete: if false;
+    }
+
+    match /presence/{docId} {
+      allow get: if isValidId(docId);
+      allow create, update: if isValidId(docId) && isAdmin() && isValidPresence(incoming()) && incoming().lastSeen == request.time;
+      allow delete: if false;
+    }
+
+    match /admin_logs/{logId} {
+      allow get: if isValidId(logId) && isAdmin();
+      allow list: if isAdminToken();
+      allow create: if isValidId(logId) && isAdmin() && isValidAdminLog(incoming()) && incoming().createdAt == request.time;
+      allow update, delete: if false;
+    }
+
+    match /test/connection {
+      allow get: if true;
+    }
+  }
+}

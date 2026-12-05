@@ -1,0 +1,6 @@
+{
+  "name": "ROBUX.US",
+  "description": "Премиальный магазин Robux для пользователей из Узбекистана: умный калькулятор стоимости в UZS, бонусные акции, отслеживание заказов, чат поддержки и личный кабинет.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
