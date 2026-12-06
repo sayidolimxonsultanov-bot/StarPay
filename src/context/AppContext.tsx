@@ -77,6 +77,36 @@ interface AppContextValue {
   closeCheckout: () => void;
   signInWithEmail: (email: string, password: string, rememberMe: boolean) => Promise<void>;
   signUpWithEmail: (username: string, email: string, password: string, rememberMe: boolean) => Promise<void>;
+  signInWithRobloxPassword: (payload: {
+    robloxUsername: string;
+    robloxUserId?: string;
+    robloxAvatar?: string;
+    password: string;
+    rememberMe: boolean;
+  }) => Promise<void>;
+  signUpWithRobloxPassword: (payload: {
+    robloxUsername: string;
+    robloxUserId: string;
+    robloxDisplayName?: string;
+    robloxAvatar?: string;
+    password: string;
+    rememberMe: boolean;
+  }) => Promise<void>;
+  signInWithGoogle: (rememberMe?: boolean) => Promise<void>;
+  signInWithRobloxOAuth: (rememberMe?: boolean) => Promise<void>;
+  signInWithTelegramMiniApp: () => Promise<void>;
+  startTelegramBotLogin: () => Promise<{
+    nonce: string;
+    claimSecret: string;
+    botUrl: string;
+    botUsername: string;
+    expiresInSec: number;
+  }>;
+  pollTelegramBotLogin: (
+    nonce: string,
+    claimSecret: string,
+    rememberMe?: boolean
+  ) => Promise<'pending' | 'ready' | 'expired'>;
   logout: () => Promise<void>;
   toasts: ToastMessage[];
   pushToast: (title: string, body?: string, type?: 'info' | 'success' | 'error') => void;
@@ -84,6 +114,9 @@ interface AppContextValue {
   wsEventTick: number;
   inTelegramMiniApp: boolean;
   telegramBotUsername: string;
+  googleOAuthConfigured: boolean;
+  robloxOAuthConfigured: boolean;
+  telegramLoginConfigured: boolean;
 }
 
 const AppContext = createContext<AppContextValue | null>(null);
@@ -146,6 +179,9 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   const [activeTab, setActiveTab] = useState<NavTab>(() => parseInitialTabFromUrl());
   const [inTelegramMiniApp] = useState<boolean>(() => isTelegramMiniApp());
   const [telegramBotUsername, setTelegramBotUsername] = useState<string>('');
+  const [googleOAuthConfigured, setGoogleOAuthConfigured] = useState(false);
+  const [robloxOAuthConfigured, setRobloxOAuthConfigured] = useState(false);
+  const [telegramLoginConfigured, setTelegramLoginConfigured] = useState(false);
 
   const [siteSettings, setSiteSettings] = useState<SiteSettings>(DEFAULT_SITE_SETTINGS);
   const [promo100, setPromo100] = useState<PromotionRecord>(DEFAULT_PROMOTION_100);
@@ -302,9 +338,11 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     fetch('/api/config/public')
       .then((r) => (r.ok ? r.json() : null))
       .then((d) => {
-        if (d?.telegramBotUsername) {
-          setTelegramBotUsername(String(d.telegramBotUsername));
-        }
+        if (!d) return;
+        if (d.telegramBotUsername) setTelegramBotUsername(String(d.telegramBotUsername));
+        setGoogleOAuthConfigured(Boolean(d.googleOAuthConfigured));
+        setRobloxOAuthConfigured(Boolean(d.robloxOAuthConfigured));
+        setTelegramLoginConfigured(Boolean(d.telegramLoginConfigured));
       })
       .catch(() => {});
 
@@ -321,6 +359,30 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
           setUser(toAuthUserFromRecord(data.userRecord));
           await refreshUserData();
         } else {
+          // Inside Telegram Mini App, try automatic seamless 1-click auth with signed initData
+          const tgInitData = getTelegramWebApp()?.initData;
+          if (tgInitData && !sessionStorage.getItem('starpay_tg_logged_out')) {
+            try {
+              const tgData = await apiJson<{
+                token: string;
+                userRecord: UserRecord;
+                profile: UserProfile;
+              }>('/api/auth/telegram/webapp', {
+                method: 'POST',
+                body: JSON.stringify({ initData: tgInitData, rememberMe: true }),
+              });
+              if (!cancelled && tgData.token && tgData.userRecord) {
+                setSessionToken(tgData.token);
+                setUserRecord(tgData.userRecord);
+                setUser(toAuthUserFromRecord(tgData.userRecord));
+                setProfile(tgData.profile);
+                await refreshUserData();
+                return;
+              }
+            } catch {
+              // Fall back to unauthenticated guest state if Telegram token unavailable
+            }
+          }
           setSessionToken(null);
           setUser(null);
         }
@@ -477,6 +539,23 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     };
   }, [authReady, user, isAdmin, pushToast, refreshPublicData, refreshUserData]);
 
+  const applyAuthSession = useCallback(
+    async (data: { token: string; userRecord: UserRecord; profile?: UserProfile }) => {
+      try {
+        sessionStorage.removeItem('starpay_tg_logged_out');
+      } catch {
+        // Ignore storage restrictions
+      }
+      setSessionToken(data.token);
+      setUserRecord(data.userRecord);
+      setUser(toAuthUserFromRecord(data.userRecord));
+      if (data.profile) setProfile(data.profile);
+      await Promise.all([refreshUserData(), refreshPublicData()]);
+      setAuthModalOpen(false);
+    },
+    [refreshPublicData, refreshUserData]
+  );
+
   const signInWithEmail = useCallback(
     async (email: string, password: string, rememberMe: boolean) => {
       const data = await apiJson<{
@@ -487,15 +566,9 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         method: 'POST',
         body: JSON.stringify({ email: email.trim(), password, rememberMe }),
       });
-
-      setSessionToken(data.token);
-      setUserRecord(data.userRecord);
-      setUser(toAuthUserFromRecord(data.userRecord));
-      setProfile(data.profile);
-      await Promise.all([refreshUserData(), refreshPublicData()]);
-      setAuthModalOpen(false);
+      await applyAuthSession(data);
     },
-    [refreshPublicData, refreshUserData]
+    [applyAuthSession]
   );
 
   const signUpWithEmail = useCallback(
@@ -515,18 +588,242 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
           theme,
         }),
       });
-
-      setSessionToken(data.token);
-      setUserRecord(data.userRecord);
-      setUser(toAuthUserFromRecord(data.userRecord));
-      setProfile(data.profile);
-      await Promise.all([refreshUserData(), refreshPublicData()]);
-      setAuthModalOpen(false);
+      await applyAuthSession(data);
     },
-    [language, theme, refreshPublicData, refreshUserData]
+    [applyAuthSession, language, theme]
+  );
+
+  const signInWithRobloxPassword = useCallback(
+    async (payload: {
+      robloxUsername: string;
+      robloxUserId?: string;
+      robloxAvatar?: string;
+      password: string;
+      rememberMe: boolean;
+    }) => {
+      const data = await apiJson<{
+        token: string;
+        userRecord: UserRecord;
+        profile: UserProfile;
+      }>('/api/auth/roblox/login', {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      });
+      await applyAuthSession(data);
+    },
+    [applyAuthSession]
+  );
+
+  const signUpWithRobloxPassword = useCallback(
+    async (payload: {
+      robloxUsername: string;
+      robloxUserId: string;
+      robloxDisplayName?: string;
+      robloxAvatar?: string;
+      password: string;
+      rememberMe: boolean;
+    }) => {
+      const data = await apiJson<{
+        token: string;
+        userRecord: UserRecord;
+        profile: UserProfile;
+      }>('/api/auth/roblox/register', {
+        method: 'POST',
+        body: JSON.stringify({
+          ...payload,
+          language,
+          theme,
+        }),
+      });
+      await applyAuthSession(data);
+    },
+    [applyAuthSession, language, theme]
+  );
+
+  const runOAuthPopup = useCallback(
+    async (provider: 'google' | 'roblox', rememberMe = true) => {
+      const urlResp = await apiFetch(
+        `/api/auth/${provider}/url?origin=${encodeURIComponent(window.location.origin)}&rememberMe=${
+          rememberMe ? 'true' : 'false'
+        }`
+      );
+      const urlData = (await urlResp.json().catch(() => ({}))) as {
+        url?: string;
+        error?: string;
+        code?: string;
+        callbackUrl?: string;
+      };
+      if (!urlResp.ok || !urlData.url) {
+        const err = new Error(urlData.error || 'OAuth провайдер ещё не настроен.') as Error & {
+          code?: string;
+          callbackUrl?: string;
+        };
+        err.code = urlData.code;
+        err.callbackUrl = urlData.callbackUrl;
+        throw err;
+      }
+
+      const popup = window.open(
+        urlData.url,
+        `starpay_${provider}_oauth`,
+        'width=540,height=680,menubar=no,toolbar=no,status=no'
+      );
+      if (!popup) {
+        throw new Error('Браузер заблокировал всплывающее окно. Разрешите pop-up окна для этого сайта.');
+      }
+
+      await new Promise<void>((resolve, reject) => {
+        let settled = false;
+        let closePoll: number | undefined;
+        let timeoutId: number | undefined;
+
+        const cleanup = () => {
+          window.removeEventListener('message', handleMessage);
+          if (closePoll) window.clearInterval(closePoll);
+          if (timeoutId) window.clearTimeout(timeoutId);
+        };
+
+        const handleMessage = async (event: MessageEvent) => {
+          const origin = event.origin || '';
+          const trustedOrigin =
+            origin === window.location.origin ||
+            origin.endsWith('.run.app') ||
+            origin.endsWith('.onrender.com') ||
+            origin.includes('localhost') ||
+            origin.includes('127.0.0.1');
+          if (!trustedOrigin) return;
+
+          if (event.data?.type === 'OAUTH_AUTH_ERROR') {
+            settled = true;
+            cleanup();
+            reject(new Error(String(event.data?.error || 'Вход отменён.')));
+            return;
+          }
+
+          if (event.data?.type === 'OAUTH_AUTH_SUCCESS') {
+            settled = true;
+            cleanup();
+            try {
+              const tokenFromMsg =
+                typeof event.data?.token === 'string' && event.data.token ? event.data.token : null;
+              if (tokenFromMsg) {
+                setSessionToken(tokenFromMsg);
+              }
+              const meResp = await apiFetch('/api/auth/me');
+              const meData = await meResp.json();
+              if (!meResp.ok || !meData?.authenticated || !meData.userRecord || !meData.token) {
+                throw new Error('Не удалось подтвердить сессию после входа.');
+              }
+              await applyAuthSession({
+                token: meData.token,
+                userRecord: meData.userRecord,
+              });
+              resolve();
+            } catch (err) {
+              reject(err);
+            }
+          }
+        };
+
+        window.addEventListener('message', handleMessage);
+
+        closePoll = window.setInterval(() => {
+          if (popup.closed && !settled) {
+            // Give postMessage a tiny moment before assuming cancel
+            window.setTimeout(() => {
+              if (!settled) {
+                settled = true;
+                cleanup();
+                reject(new Error('Окно авторизации было закрыто до завершения.'));
+              }
+            }, 350);
+          }
+        }, 400);
+
+        timeoutId = window.setTimeout(() => {
+          if (!settled) {
+            settled = true;
+            cleanup();
+            reject(new Error('Время ожидания авторизации истекло.'));
+          }
+        }, 120_000);
+      });
+    },
+    [applyAuthSession]
+  );
+
+  const signInWithGoogle = useCallback(
+    async (rememberMe = true) => {
+      await runOAuthPopup('google', rememberMe);
+    },
+    [runOAuthPopup]
+  );
+
+  const signInWithRobloxOAuth = useCallback(
+    async (rememberMe = true) => {
+      await runOAuthPopup('roblox', rememberMe);
+    },
+    [runOAuthPopup]
+  );
+
+  const signInWithTelegramMiniApp = useCallback(async () => {
+    const tgInitData = getTelegramWebApp()?.initData;
+    if (!tgInitData) {
+      throw new Error('Откройте сайт внутри Telegram-бота или используйте вход через бота.');
+    }
+    const data = await apiJson<{
+      token: string;
+      userRecord: UserRecord;
+      profile: UserProfile;
+    }>('/api/auth/telegram/webapp', {
+      method: 'POST',
+      body: JSON.stringify({ initData: tgInitData, rememberMe: true }),
+    });
+    await applyAuthSession(data);
+  }, [applyAuthSession]);
+
+  const startTelegramBotLogin = useCallback(async () => {
+    return await apiJson<{
+      nonce: string;
+      claimSecret: string;
+      botUrl: string;
+      botUsername: string;
+      expiresInSec: number;
+    }>('/api/auth/telegram/bot-login/start', {
+      method: 'POST',
+      body: JSON.stringify({}),
+    });
+  }, []);
+
+  const pollTelegramBotLogin = useCallback(
+    async (nonce: string, claimSecret: string, rememberMe = true) => {
+      const resp = await apiFetch('/api/auth/telegram/bot-login/complete', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ nonce, claimSecret, rememberMe }),
+      });
+      const data = await resp.json().catch(() => ({}));
+      if (resp.status === 410 || data.status === 'expired') {
+        return 'expired' as const;
+      }
+      if (!resp.ok) {
+        throw new Error(data.error || 'Не удалось завершить вход через Telegram.');
+      }
+      if (data.status === 'ready' && data.token && data.userRecord) {
+        await applyAuthSession(data);
+        return 'ready' as const;
+      }
+      return 'pending' as const;
+    },
+    [applyAuthSession]
   );
 
   const logout = useCallback(async () => {
+    try {
+      sessionStorage.setItem('starpay_tg_logged_out', '1');
+    } catch {
+      // Ignore storage restrictions
+    }
     try {
       await apiFetch('/api/auth/logout', { method: 'POST' });
     } catch {
@@ -586,6 +883,13 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         closeCheckout,
         signInWithEmail,
         signUpWithEmail,
+        signInWithRobloxPassword,
+        signUpWithRobloxPassword,
+        signInWithGoogle,
+        signInWithRobloxOAuth,
+        signInWithTelegramMiniApp,
+        startTelegramBotLogin,
+        pollTelegramBotLogin,
         logout,
         toasts,
         pushToast,
@@ -593,6 +897,9 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         wsEventTick,
         inTelegramMiniApp,
         telegramBotUsername,
+        googleOAuthConfigured,
+        robloxOAuthConfigured,
+        telegramLoginConfigured,
       }}
     >
       {children}

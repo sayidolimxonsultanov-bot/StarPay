@@ -417,10 +417,17 @@ app.get('/api/health', (_req, res) => {
 // Public store support config (non-sensitive)
 app.get('/api/config/public', (_req, res) => {
   const cfg = getPaymentConfig();
+  const tgStatus = telegramBot.getStatus();
   res.json({
     supportTelegram: cfg.supportTelegram,
-    robloxOAuthConfigured: Boolean(process.env.ROBLOX_CLIENT_ID && process.env.ROBLOX_CLIENT_SECRET),
-    telegramBotUsername: telegramBot.getStatus().botUsername || '',
+    googleOAuthConfigured: Boolean(
+      process.env.GOOGLE_CLIENT_ID?.trim() && process.env.GOOGLE_CLIENT_SECRET?.trim()
+    ),
+    robloxOAuthConfigured: Boolean(
+      process.env.ROBLOX_CLIENT_ID?.trim() && process.env.ROBLOX_CLIENT_SECRET?.trim()
+    ),
+    telegramLoginConfigured: Boolean(tgStatus.configured && tgStatus.botUsername),
+    telegramBotUsername: tgStatus.botUsername || '',
     demoMode: false,
   });
 });
@@ -430,6 +437,176 @@ app.get('/api/bootstrap/public', (_req, res) => {
   const cfg = getPaymentConfig();
   res.json(serverDb.getPublicBootstrap(cfg.supportTelegram));
 });
+
+// --- OAuth State & Popup Helpers (Google + Roblox) ---
+interface PendingOAuthState {
+  provider: 'google' | 'roblox';
+  redirectUri: string;
+  codeVerifier?: string;
+  rememberMe: boolean;
+  createdAt: number;
+}
+
+const pendingOAuthStates = new Map<string, PendingOAuthState>();
+
+function pruneOAuthStates() {
+  const cutoff = Date.now() - 10 * 60_000;
+  for (const [k, v] of pendingOAuthStates.entries()) {
+    if (v.createdAt < cutoff) pendingOAuthStates.delete(k);
+  }
+}
+
+function isAllowedOAuthOrigin(originUrl: string, req: Request): boolean {
+  try {
+    const parsed = new URL(originUrl);
+    if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return false;
+    const host = parsed.hostname.toLowerCase();
+    const reqHost = String(req.headers['x-forwarded-host'] || req.headers.host || '')
+      .split(':')[0]
+      .toLowerCase();
+    if (reqHost && host === reqHost) return true;
+
+    for (const envCandidate of [process.env.APP_URL, process.env.RENDER_EXTERNAL_URL]) {
+      if (!envCandidate) continue;
+      try {
+        if (new URL(envCandidate).hostname.toLowerCase() === host) return true;
+      } catch {
+        // Ignore invalid env URL
+      }
+    }
+
+    if (
+      host.endsWith('.run.app') ||
+      host.endsWith('.onrender.com') ||
+      host === 'localhost' ||
+      host === '127.0.0.1'
+    ) {
+      return true;
+    }
+    return false;
+  } catch {
+    return false;
+  }
+}
+
+function resolveOAuthCallbackUrl(req: Request, callbackPath: string): string {
+  const queryOrigin = typeof req.query?.origin === 'string' ? req.query.origin.trim() : '';
+  if (queryOrigin && isAllowedOAuthOrigin(queryOrigin, req)) {
+    return `${queryOrigin.replace(/\/+$/, '')}${callbackPath}`;
+  }
+  const envOrigin = (process.env.APP_URL || process.env.RENDER_EXTERNAL_URL || '').trim();
+  if (envOrigin && isAllowedOAuthOrigin(envOrigin, req)) {
+    return `${envOrigin.replace(/\/+$/, '')}${callbackPath}`;
+  }
+  const proto = isHttpsRequest(req) ? 'https' : 'http';
+  const host = String(req.headers['x-forwarded-host'] || req.headers.host || `127.0.0.1:${PORT}`).trim();
+  return `${proto}://${host}${callbackPath}`;
+}
+
+function sendOAuthPopupResponse(
+  res: Response,
+  payload: { type: 'OAUTH_AUTH_SUCCESS'; provider: 'google' | 'roblox'; token: string } | { type: 'OAUTH_AUTH_ERROR'; error: string }
+) {
+  const safeJson = JSON.stringify(payload).replace(/</g, '\\u003c');
+  const title = payload.type === 'OAUTH_AUTH_SUCCESS' ? 'Вход выполнен' : 'Ошибка авторизации';
+  const bodyMsg =
+    payload.type === 'OAUTH_AUTH_SUCCESS'
+      ? 'Авторизация успешна. Это окно закроется автоматически...'
+      : String(payload.error || 'Не удалось завершить вход.').replace(/[<>&"]/g, '');
+
+  res.setHeader('Content-Type', 'text/html; charset=utf-8');
+  res.send(`<!DOCTYPE html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8" />
+  <title>${title} — StarPay</title>
+  <style>
+    body { font-family: system-ui, sans-serif; background: #080810; color: #f8fafc; display: flex; align-items: center; justify-content: center; min-height: 100vh; margin: 0; text-align: center; padding: 24px; }
+    .card { max-width: 380px; background: #10101C; border: 1px solid rgba(255,255,255,0.12); border-radius: 20px; padding: 28px; }
+    a { color: #2dd4bf; font-weight: 600; text-decoration: none; display: inline-block; margin-top: 14px; }
+  </style>
+</head>
+<body>
+  <div class="card">
+    <p>${bodyMsg}</p>
+    <a href="/">Вернуться в StarPay</a>
+  </div>
+  <script>
+    (function() {
+      var data = ${safeJson};
+      try {
+        if (window.opener) {
+          window.opener.postMessage(data, '*');
+          setTimeout(function() { window.close(); }, 150);
+          return;
+        }
+      } catch (e) {}
+      if (data.type === 'OAUTH_AUTH_SUCCESS') {
+        window.location.href = '/';
+      }
+    })();
+  </script>
+</body>
+</html>`);
+}
+
+function verifyTelegramWebAppInitData(
+  initData: string,
+  botToken: string
+): { telegramId: string; username?: string; firstName?: string; lastName?: string; photoUrl?: string } {
+  const params = new URLSearchParams(initData);
+  const hash = params.get('hash') || '';
+  if (!hash) {
+    throw new Error('Отсутствует подпись Telegram WebApp.');
+  }
+
+  const authDate = Number(params.get('auth_date') || 0);
+  const nowSec = Math.floor(Date.now() / 1000);
+  if (!Number.isFinite(authDate) || Math.abs(nowSec - authDate) > 86400) {
+    throw new Error('Данные сессии Telegram устарели. Перезапустите мини-приложение.');
+  }
+
+  const pairs: string[] = [];
+  params.forEach((value, key) => {
+    if (key !== 'hash') {
+      pairs.push(`${key}=${value}`);
+    }
+  });
+  pairs.sort();
+  const dataCheckString = pairs.join('\n');
+
+  const secretKey = crypto.createHmac('sha256', 'WebAppData').update(botToken).digest();
+  const computedHash = crypto.createHmac('sha256', secretKey).update(dataCheckString).digest('hex');
+
+  const a = Buffer.from(computedHash, 'utf8');
+  const b = Buffer.from(hash.toLowerCase(), 'utf8');
+  if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) {
+    throw new Error('Недействительная подпись Telegram.');
+  }
+
+  const userJson = params.get('user');
+  if (!userJson) {
+    throw new Error('Telegram не передал данные пользователя.');
+  }
+  const parsedUser = JSON.parse(userJson) as {
+    id?: number;
+    username?: string;
+    first_name?: string;
+    last_name?: string;
+    photo_url?: string;
+  };
+  if (!parsedUser?.id) {
+    throw new Error('Некорректный профиль Telegram.');
+  }
+
+  return {
+    telegramId: String(parsedUser.id),
+    username: parsedUser.username || '',
+    firstName: parsedUser.first_name || '',
+    lastName: parsedUser.last_name || '',
+    photoUrl: parsedUser.photo_url || '',
+  };
+}
 
 // --- Custom Server Authentication Routes ---
 app.post('/api/auth/register', (req, res) => {
@@ -491,6 +668,421 @@ app.post('/api/auth/login', (req, res) => {
   } catch (err: any) {
     res.status(401).json({ error: err?.message || 'Неверный Email или пароль.' });
   }
+});
+
+// Roblox Username + Password registration & login (no OAuth keys needed)
+app.post('/api/auth/roblox/register', (req, res) => {
+  const ip = req.ip || 'unknown';
+  if (!checkRateLimit(`auth-rblx-reg:${ip}`, 15, 15 * 60_000)) {
+    res.status(429).json({ error: 'Слишком много попыток регистрации. Попробуйте позже.' });
+    return;
+  }
+  try {
+    const rememberMe = req.body?.rememberMe !== false;
+    const { user, profile } = serverDb.registerWithRobloxPassword({
+      robloxUsername: String(req.body?.robloxUsername || ''),
+      robloxUserId: String(req.body?.robloxUserId || ''),
+      robloxDisplayName: req.body?.robloxDisplayName,
+      robloxAvatar: req.body?.robloxAvatar,
+      password: String(req.body?.password || ''),
+      rememberMe,
+      language: req.body?.language,
+      theme: req.body?.theme,
+    });
+    const token = createUserSessionToken(user.uid, rememberMe);
+    setSessionCookie(req, res, token, rememberMe);
+    broadcastAll({ type: 'data:sync', scope: 'public' });
+    res.json({
+      token,
+      userRecord: sanitizeUser(user),
+      profile,
+    });
+  } catch (err: any) {
+    res.status(400).json({ error: err?.message || 'Не удалось зарегистрироваться через Roblox.' });
+  }
+});
+
+app.post('/api/auth/roblox/login', (req, res) => {
+  const ip = req.ip || 'unknown';
+  if (!checkRateLimit(`auth-rblx-login:${ip}`, 25, 15 * 60_000)) {
+    res.status(429).json({ error: 'Слишком много попыток входа. Попробуйте позже.' });
+    return;
+  }
+  try {
+    const rememberMe = req.body?.rememberMe !== false;
+    const { user, profile } = serverDb.loginWithRobloxPassword({
+      robloxUsername: String(req.body?.robloxUsername || ''),
+      robloxUserId: req.body?.robloxUserId,
+      robloxAvatar: req.body?.robloxAvatar,
+      password: String(req.body?.password || ''),
+      rememberMe,
+    });
+    const token = createUserSessionToken(user.uid, rememberMe);
+    setSessionCookie(req, res, token, rememberMe);
+    res.json({
+      token,
+      userRecord: sanitizeUser(user),
+      profile,
+    });
+  } catch (err: any) {
+    res.status(401).json({ error: err?.message || 'Неверный ник Roblox или пароль.' });
+  }
+});
+
+// Google OAuth 2.0 URL & Callback
+app.get('/api/auth/google/url', (req, res) => {
+  const clientId = process.env.GOOGLE_CLIENT_ID?.trim();
+  const clientSecret = process.env.GOOGLE_CLIENT_SECRET?.trim();
+  const redirectUri = resolveOAuthCallbackUrl(req, '/auth/google/callback');
+
+  if (!clientId || !clientSecret) {
+    res.status(501).json({
+      code: 'OAUTH_NOT_CONFIGURED',
+      callbackUrl: redirectUri,
+      error: 'Google OAuth ещё не подключён. Добавьте GOOGLE_CLIENT_ID и GOOGLE_CLIENT_SECRET в Render.',
+    });
+    return;
+  }
+
+  pruneOAuthStates();
+  const state = crypto.randomBytes(24).toString('base64url');
+  const rememberMe = req.query?.rememberMe !== 'false';
+  pendingOAuthStates.set(state, {
+    provider: 'google',
+    redirectUri,
+    rememberMe,
+    createdAt: Date.now(),
+  });
+
+  const params = new URLSearchParams({
+    client_id: clientId,
+    redirect_uri: redirectUri,
+    response_type: 'code',
+    scope: 'openid email profile',
+    state,
+    prompt: 'select_account',
+  });
+
+  res.json({ url: `https://accounts.google.com/o/oauth2/v2/auth?${params.toString()}` });
+});
+
+app.get(['/auth/google/callback', '/auth/google/callback/'], async (req, res) => {
+  const clientId = process.env.GOOGLE_CLIENT_ID?.trim();
+  const clientSecret = process.env.GOOGLE_CLIENT_SECRET?.trim();
+  if (!clientId || !clientSecret) {
+    sendOAuthPopupResponse(res, {
+      type: 'OAUTH_AUTH_ERROR',
+      error: 'Google OAuth не настроен на сервере.',
+    });
+    return;
+  }
+
+  const code = String(req.query?.code || '');
+  const state = String(req.query?.state || '');
+  const stored = state ? pendingOAuthStates.get(state) : undefined;
+  if (state) pendingOAuthStates.delete(state);
+
+  if (!code || !stored || stored.provider !== 'google' || Date.now() - stored.createdAt > 10 * 60_000) {
+    sendOAuthPopupResponse(res, {
+      type: 'OAUTH_AUTH_ERROR',
+      error: 'Сессия авторизации Google устарела или отменена.',
+    });
+    return;
+  }
+
+  try {
+    const tokenResp = await fetch('https://oauth2.googleapis.com/token', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams({
+        code,
+        client_id: clientId,
+        client_secret: clientSecret,
+        redirect_uri: stored.redirectUri,
+        grant_type: 'authorization_code',
+      }).toString(),
+    });
+
+    const tokenJson = (await tokenResp.json()) as { access_token?: string; error_description?: string };
+    if (!tokenResp.ok || !tokenJson.access_token) {
+      throw new Error(tokenJson.error_description || 'Не удалось обменять код Google OAuth.');
+    }
+
+    const userInfoResp = await fetch('https://openidconnect.googleapis.com/v1/userinfo', {
+      headers: { Authorization: `Bearer ${tokenJson.access_token}` },
+    });
+    const info = (await userInfoResp.json()) as {
+      sub?: string;
+      email?: string;
+      email_verified?: boolean;
+      name?: string;
+      picture?: string;
+    };
+    if (!userInfoResp.ok || !info.sub || !info.email) {
+      throw new Error('Не удалось получить профиль пользователя Google.');
+    }
+
+    const { user, isNew } = serverDb.upsertGoogleUser({
+      sub: info.sub,
+      email: info.email,
+      emailVerified: Boolean(info.email_verified),
+      name: info.name,
+      picture: info.picture,
+      rememberMe: stored.rememberMe,
+    });
+
+    const sessionToken = createUserSessionToken(user.uid, stored.rememberMe);
+    setSessionCookie(req, res, sessionToken, stored.rememberMe);
+    if (isNew) {
+      broadcastAll({ type: 'data:sync', scope: 'public' });
+    }
+    sendOAuthPopupResponse(res, {
+      type: 'OAUTH_AUTH_SUCCESS',
+      provider: 'google',
+      token: sessionToken,
+    });
+  } catch (err: any) {
+    sendOAuthPopupResponse(res, {
+      type: 'OAUTH_AUTH_ERROR',
+      error: err?.message || 'Ошибка входа через Google.',
+    });
+  }
+});
+
+// Official Roblox OAuth 2.0 (PKCE + OpenID) URL & Callback
+app.get('/api/auth/roblox/url', (req, res) => {
+  const clientId = process.env.ROBLOX_CLIENT_ID?.trim();
+  const clientSecret = process.env.ROBLOX_CLIENT_SECRET?.trim();
+  const redirectUri = resolveOAuthCallbackUrl(req, '/auth/roblox/callback');
+
+  if (!clientId || !clientSecret) {
+    res.status(501).json({
+      code: 'OAUTH_NOT_CONFIGURED',
+      callbackUrl: redirectUri,
+      error: 'Официальный Roblox OAuth ещё не настроен. Добавьте ROBLOX_CLIENT_ID и ROBLOX_CLIENT_SECRET в Render или войдите по нику Roblox.',
+    });
+    return;
+  }
+
+  pruneOAuthStates();
+  const state = crypto.randomBytes(24).toString('base64url');
+  const codeVerifier = crypto.randomBytes(32).toString('base64url');
+  const codeChallenge = crypto.createHash('sha256').update(codeVerifier).digest('base64url');
+  const rememberMe = req.query?.rememberMe !== 'false';
+
+  pendingOAuthStates.set(state, {
+    provider: 'roblox',
+    redirectUri,
+    codeVerifier,
+    rememberMe,
+    createdAt: Date.now(),
+  });
+
+  const params = new URLSearchParams({
+    client_id: clientId,
+    redirect_uri: redirectUri,
+    response_type: 'code',
+    scope: 'openid profile',
+    state,
+    code_challenge: codeChallenge,
+    code_challenge_method: 'S256',
+  });
+
+  res.json({ url: `https://apis.roblox.com/oauth/v1/authorize?${params.toString()}` });
+});
+
+app.get(['/auth/roblox/callback', '/auth/roblox/callback/'], async (req, res) => {
+  const clientId = process.env.ROBLOX_CLIENT_ID?.trim();
+  const clientSecret = process.env.ROBLOX_CLIENT_SECRET?.trim();
+  if (!clientId || !clientSecret) {
+    sendOAuthPopupResponse(res, {
+      type: 'OAUTH_AUTH_ERROR',
+      error: 'Roblox OAuth не настроен на сервере.',
+    });
+    return;
+  }
+
+  const code = String(req.query?.code || '');
+  const state = String(req.query?.state || '');
+  const stored = state ? pendingOAuthStates.get(state) : undefined;
+  if (state) pendingOAuthStates.delete(state);
+
+  if (
+    !code ||
+    !stored ||
+    stored.provider !== 'roblox' ||
+    !stored.codeVerifier ||
+    Date.now() - stored.createdAt > 10 * 60_000
+  ) {
+    sendOAuthPopupResponse(res, {
+      type: 'OAUTH_AUTH_ERROR',
+      error: 'Сессия авторизации Roblox устарела или отменена.',
+    });
+    return;
+  }
+
+  try {
+    const tokenResp = await fetch('https://apis.roblox.com/oauth/v1/token', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams({
+        client_id: clientId,
+        client_secret: clientSecret,
+        grant_type: 'authorization_code',
+        code,
+        redirect_uri: stored.redirectUri,
+        code_verifier: stored.codeVerifier,
+      }).toString(),
+    });
+
+    const tokenJson = (await tokenResp.json()) as { access_token?: string; error_description?: string };
+    if (!tokenResp.ok || !tokenJson.access_token) {
+      throw new Error(tokenJson.error_description || 'Не удалось обменять код Roblox OAuth.');
+    }
+
+    const infoResp = await fetch('https://apis.roblox.com/oauth/v1/userinfo', {
+      headers: { Authorization: `Bearer ${tokenJson.access_token}` },
+    });
+    const info = (await infoResp.json()) as {
+      sub?: string;
+      preferred_username?: string;
+      name?: string;
+      nickname?: string;
+      picture?: string;
+    };
+    if (!infoResp.ok || !info.sub || (!info.preferred_username && !info.name)) {
+      throw new Error('Roblox не вернул данные аккаунта.');
+    }
+
+    let avatarPicture = info.picture || '';
+    if (!avatarPicture) {
+      try {
+        const thumbResp = await fetch(
+          `https://thumbnails.roblox.com/v1/users/avatar-headshot?userIds=${encodeURIComponent(info.sub)}&size=150x150&format=Png&isCircular=false`
+        );
+        if (thumbResp.ok) {
+          const thumbData = (await thumbResp.json()) as { data?: Array<{ imageUrl?: string }> };
+          avatarPicture = thumbData.data?.[0]?.imageUrl || '';
+        }
+      } catch {
+        // Ignore thumbnail fallback failure
+      }
+    }
+
+    const { user, isNew } = serverDb.upsertRobloxOAuthUser({
+      sub: info.sub,
+      preferredUsername: info.preferred_username || info.name || `user_${info.sub}`,
+      name: info.name || info.nickname,
+      picture: avatarPicture,
+      rememberMe: stored.rememberMe,
+    });
+
+    const sessionToken = createUserSessionToken(user.uid, stored.rememberMe);
+    setSessionCookie(req, res, sessionToken, stored.rememberMe);
+    if (isNew) {
+      broadcastAll({ type: 'data:sync', scope: 'public' });
+    }
+    sendOAuthPopupResponse(res, {
+      type: 'OAUTH_AUTH_SUCCESS',
+      provider: 'roblox',
+      token: sessionToken,
+    });
+  } catch (err: any) {
+    sendOAuthPopupResponse(res, {
+      type: 'OAUTH_AUTH_ERROR',
+      error: err?.message || 'Ошибка входа через Roblox OAuth.',
+    });
+  }
+});
+
+// Telegram 1-Click Login (Mini App initData & Browser Bot Deep-Link)
+app.post('/api/auth/telegram/webapp', (req, res) => {
+  const ip = req.ip || 'unknown';
+  if (!checkRateLimit(`auth-tg-wa:${ip}`, 30, 15 * 60_000)) {
+    res.status(429).json({ error: 'Слишком много попыток входа.' });
+    return;
+  }
+
+  const botToken = telegramBot.getConfig().botToken;
+  if (!botToken) {
+    res.status(503).json({ error: 'Telegram-бот не подключён на сервере.' });
+    return;
+  }
+
+  const initData = String(req.body?.initData || '');
+  const rememberMe = req.body?.rememberMe !== false;
+
+  try {
+    const tgUser = verifyTelegramWebAppInitData(initData, botToken);
+    const { user, profile, isNew } = serverDb.upsertTelegramUser({
+      ...tgUser,
+      rememberMe,
+    });
+    const token = createUserSessionToken(user.uid, rememberMe);
+    setSessionCookie(req, res, token, rememberMe);
+    if (isNew) {
+      broadcastAll({ type: 'data:sync', scope: 'public' });
+    }
+    res.json({
+      token,
+      userRecord: sanitizeUser(user),
+      profile,
+    });
+  } catch (err: any) {
+    res.status(401).json({ error: err?.message || 'Ошибка проверки Telegram Mini App.' });
+  }
+});
+
+app.post('/api/auth/telegram/bot-login/start', (req, res) => {
+  const ip = req.ip || 'unknown';
+  if (!checkRateLimit(`auth-tg-start:${ip}`, 25, 15 * 60_000)) {
+    res.status(429).json({ error: 'Слишком много запросов. Подождите немного.' });
+    return;
+  }
+
+  try {
+    const session = telegramBot.createBrowserLoginSession();
+    res.json(session);
+  } catch (err: any) {
+    res.status(503).json({ error: err?.message || 'Telegram-бот ещё не запущен на сервере.' });
+  }
+});
+
+app.post('/api/auth/telegram/bot-login/complete', (req, res) => {
+  const nonce = String(req.body?.nonce || '').trim();
+  const claimSecret = String(req.body?.claimSecret || '').trim();
+  const rememberMe = req.body?.rememberMe !== false;
+
+  if (!nonce || !claimSecret) {
+    res.status(400).json({ error: 'Недостаточно данных для проверки входа.' });
+    return;
+  }
+
+  const result = telegramBot.consumeBrowserLoginSession(nonce, claimSecret);
+  if (result.status === 'pending') {
+    res.json({ status: 'pending' });
+    return;
+  }
+  if (result.status === 'expired') {
+    res.status(410).json({ status: 'expired', error: 'Ссылка подтверждения истекла. Попробуйте снова.' });
+    return;
+  }
+
+  const { user, profile, isNew } = serverDb.upsertTelegramUser({
+    ...result.user,
+    rememberMe,
+  });
+  const token = createUserSessionToken(user.uid, rememberMe);
+  setSessionCookie(req, res, token, rememberMe);
+  if (isNew) {
+    broadcastAll({ type: 'data:sync', scope: 'public' });
+  }
+  res.json({
+    status: 'ready',
+    token,
+    userRecord: sanitizeUser(user),
+    profile,
+  });
 });
 
 app.post('/api/auth/logout', (req, res) => {

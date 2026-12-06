@@ -218,10 +218,17 @@ export function AccountPage() {
               {profile?.username || user.displayName || 'Player'}
             </h1>
             <div className="text-sm text-slate-500 dark:text-slate-400">
-              {user.email} · Дата регистрации: {regDate}
+              {user.email.endsWith('.starpay.local')
+                ? userRecord?.authProvider === 'telegram'
+                  ? `Telegram${userRecord.telegramUsername ? ` @${userRecord.telegramUsername}` : ''}`
+                  : userRecord?.authProvider === 'roblox'
+                  ? `Roblox${userRecord.robloxUsername ? ` @${userRecord.robloxUsername}` : ''}`
+                  : 'StarPay аккаунт'
+                : user.email}{' '}
+              · Дата регистрации: {regDate}
             </div>
             {profile?.robloxUsername && (
-              <div className="text-xs text-violet-600 dark:text-amber-400 font-medium mt-0.5">
+              <div className="text-xs text-teal-600 dark:text-amber-400 font-medium mt-0.5">
                 Roblox: @{profile.robloxUsername}
               </div>
             )}

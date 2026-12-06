@@ -27,7 +27,12 @@ export interface StoredUserRecord {
   email: string;
   emailVerified: boolean;
   username: string;
-  authProvider: 'google' | 'email' | 'roblox';
+  authProvider: 'google' | 'email' | 'roblox' | 'telegram';
+  googleSub?: string;
+  robloxUserId?: string;
+  robloxUsername?: string;
+  telegramId?: string;
+  telegramUsername?: string;
   role: 'user' | 'admin';
   rememberMe: boolean;
   passwordHash: string;
@@ -41,7 +46,9 @@ export interface PublicUserRecord {
   email: string;
   emailVerified: boolean;
   username: string;
-  authProvider: 'google' | 'email' | 'roblox';
+  authProvider: 'google' | 'email' | 'roblox' | 'telegram';
+  robloxUsername?: string;
+  telegramUsername?: string;
   role: 'user' | 'admin';
   rememberMe?: boolean;
   createdAt: string;
@@ -359,6 +366,8 @@ export function sanitizeUser(user: StoredUserRecord): PublicUserRecord {
     emailVerified: user.emailVerified,
     username: user.username,
     authProvider: user.authProvider,
+    ...(user.robloxUsername ? { robloxUsername: user.robloxUsername } : {}),
+    ...(user.telegramUsername ? { telegramUsername: user.telegramUsername } : {}),
     role: user.role,
     rememberMe: user.rememberMe,
     createdAt: user.createdAt,
@@ -602,7 +611,13 @@ export function createServerDb(privateDataDir: string) {
     }): { user: StoredUserRecord; profile: UserProfile } {
       const email = input.email.trim().toLowerCase();
       const user = findUserByEmail(email);
-      if (!user || !verifyPasswordScrypt(input.password, user.salt, user.passwordHash)) {
+      if (!user) {
+        throw new Error('Неверный Email или пароль.');
+      }
+      if (!user.salt || !user.passwordHash) {
+        throw new Error('Этот аккаунт использует быстрый вход (Google / Roblox / Telegram). Войдите через соответствующую кнопку.');
+      }
+      if (!verifyPasswordScrypt(input.password, user.salt, user.passwordHash)) {
         throw new Error('Неверный Email или пароль.');
       }
 
@@ -630,6 +645,446 @@ export function createServerDb(privateDataDir: string) {
 
       saveDb();
       return { user, profile: state.profiles[user.uid] };
+    },
+
+    registerWithRobloxPassword(input: {
+      robloxUsername: string;
+      robloxUserId: string;
+      robloxDisplayName?: string;
+      robloxAvatar?: string;
+      password: string;
+      rememberMe: boolean;
+      language?: Language;
+      theme?: ThemeMode;
+    }): { user: StoredUserRecord; profile: UserProfile } {
+      const robloxUsername = String(input.robloxUsername || '').trim();
+      const robloxUserId = String(input.robloxUserId || '').trim();
+      if (!/^[a-zA-Z0-9_]{3,20}$/.test(robloxUsername) || !/^\d{1,24}$/.test(robloxUserId)) {
+        throw new Error('Сначала проверьте корректный аккаунт Roblox.');
+      }
+      if (!input.password || input.password.length < 6 || input.password.length > 128) {
+        throw new Error('Пароль должен содержать от 6 до 128 символов.');
+      }
+
+      const existing = Object.values(state.users).find(
+        (u) =>
+          u.robloxUserId === robloxUserId ||
+          u.robloxUsername?.toLowerCase() === robloxUsername.toLowerCase()
+      );
+      if (existing) {
+        throw new Error('Этот аккаунт Roblox уже зарегистрирован. Переключитесь на «Войти».');
+      }
+
+      const uid = genId('u');
+      const salt = crypto.randomBytes(16).toString('hex');
+      const passwordHash = hashUserPassword(input.password, salt);
+      const now = new Date().toISOString();
+      const displayName = String(input.robloxDisplayName || robloxUsername).trim().slice(0, 32) || robloxUsername;
+      const email = `roblox_${robloxUserId}@roblox.starpay.local`;
+
+      const storedUser: StoredUserRecord = {
+        uid,
+        email,
+        emailVerified: true,
+        username: displayName,
+        authProvider: 'roblox',
+        robloxUserId,
+        robloxUsername,
+        role: 'user',
+        rememberMe: Boolean(input.rememberMe),
+        passwordHash,
+        salt,
+        createdAt: now,
+        lastLoginAt: now,
+      };
+
+      const lang: Language =
+        input.language === 'uz' || input.language === 'en' ? input.language : 'ru';
+      const thm: ThemeMode = input.theme === 'light' ? 'light' : 'dark';
+
+      const profile: UserProfile = {
+        uid,
+        username: displayName,
+        avatarUrl: String(input.robloxAvatar || '').trim() || DEFAULT_AVATAR,
+        robloxUsername,
+        robloxUserId,
+        language: lang,
+        theme: thm,
+        marketingNotifications: true,
+        promo100Claimed: false,
+        secretBonusClaimed: false,
+        updatedAt: now,
+      };
+
+      state.users[uid] = storedUser;
+      state.profiles[uid] = profile;
+
+      const totalRegistered = Object.keys(state.users).length;
+      state.siteSettings.registeredUsersCount = Math.max(
+        state.siteSettings.registeredUsersCount + 1,
+        totalRegistered
+      );
+      if (
+        state.siteSettings.registeredUsersCount >= (state.siteSettings.secretTargetUsers || 100) &&
+        state.siteSettings.completedOrdersCount >= (state.siteSettings.secretTargetOrders || 100)
+      ) {
+        state.siteSettings.secretBonusUnlocked = true;
+      }
+      state.siteSettings.updatedAt = now;
+
+      saveDb();
+      return { user: storedUser, profile };
+    },
+
+    loginWithRobloxPassword(input: {
+      robloxUsername: string;
+      robloxUserId?: string;
+      robloxAvatar?: string;
+      password: string;
+      rememberMe: boolean;
+    }): { user: StoredUserRecord; profile: UserProfile } {
+      const cleanName = String(input.robloxUsername || '').trim().replace(/^@/, '').toLowerCase();
+      const cleanId = String(input.robloxUserId || '').trim();
+      if (!cleanName && !cleanId) {
+        throw new Error('Введите ник Roblox.');
+      }
+
+      const user = Object.values(state.users).find(
+        (u) =>
+          (cleanId && u.robloxUserId === cleanId) ||
+          (cleanName && u.robloxUsername?.toLowerCase() === cleanName)
+      );
+      if (!user) {
+        throw new Error('Аккаунт с таким ником Roblox ещё не зарегистрирован.');
+      }
+      if (!user.salt || !user.passwordHash) {
+        throw new Error('Этот аккаунт привязан через официальный Roblox OAuth. Нажмите «Войти через Roblox OAuth».');
+      }
+      if (!verifyPasswordScrypt(input.password, user.salt, user.passwordHash)) {
+        throw new Error('Неверный пароль для этого аккаунта Roblox.');
+      }
+
+      const now = new Date().toISOString();
+      user.lastLoginAt = now;
+      user.rememberMe = Boolean(input.rememberMe);
+      if (!state.profiles[user.uid]) {
+        state.profiles[user.uid] = {
+          uid: user.uid,
+          username: user.username,
+          avatarUrl: String(input.robloxAvatar || '').trim() || DEFAULT_AVATAR,
+          robloxUsername: user.robloxUsername,
+          robloxUserId: user.robloxUserId,
+          language: 'ru',
+          theme: 'dark',
+          marketingNotifications: true,
+          promo100Claimed: false,
+          secretBonusClaimed: false,
+          updatedAt: now,
+        };
+      } else if (input.robloxAvatar && state.profiles[user.uid].avatarUrl === DEFAULT_AVATAR) {
+        state.profiles[user.uid].avatarUrl = input.robloxAvatar;
+        state.profiles[user.uid].updatedAt = now;
+      }
+
+      saveDb();
+      return { user, profile: state.profiles[user.uid] };
+    },
+
+    upsertGoogleUser(input: {
+      sub: string;
+      email: string;
+      emailVerified: boolean;
+      name?: string;
+      picture?: string;
+      rememberMe?: boolean;
+    }): { user: StoredUserRecord; profile: UserProfile; isNew: boolean } {
+      const sub = String(input.sub || '').trim();
+      const email = String(input.email || '').trim().toLowerCase();
+      if (!sub || !email) {
+        throw new Error('Google не вернул обязательные данные аккаунта.');
+      }
+
+      const now = new Date().toISOString();
+      let user = Object.values(state.users).find((u) => u.googleSub === sub);
+      if (!user && input.emailVerified) {
+        user = findUserByEmail(email);
+      }
+
+      if (user) {
+        user.googleSub = sub;
+        user.emailVerified = Boolean(user.emailVerified || input.emailVerified);
+        user.lastLoginAt = now;
+        user.rememberMe = input.rememberMe !== false;
+        if (user.emailVerified && isReservedAdminEmail(user.email)) {
+          user.role = 'admin';
+        }
+        if (!state.profiles[user.uid]) {
+          state.profiles[user.uid] = {
+            uid: user.uid,
+            username: user.username,
+            avatarUrl: input.picture || DEFAULT_AVATAR,
+            language: 'ru',
+            theme: 'dark',
+            marketingNotifications: true,
+            promo100Claimed: false,
+            secretBonusClaimed: false,
+            updatedAt: now,
+          };
+        } else if (input.picture && state.profiles[user.uid].avatarUrl === DEFAULT_AVATAR) {
+          state.profiles[user.uid].avatarUrl = input.picture;
+          state.profiles[user.uid].updatedAt = now;
+        }
+        saveDb();
+        return { user, profile: state.profiles[user.uid], isNew: false };
+      }
+
+      const rawName = String(input.name || email.split('@')[0] || 'Player')
+        .replace(/[^a-zA-Z0-9_\-а-яА-ЯёЁ\s]/g, '')
+        .trim()
+        .slice(0, 32);
+      const username = rawName.length >= 2 ? rawName : 'Player';
+      const uid = genId('u');
+
+      const storedUser: StoredUserRecord = {
+        uid,
+        email,
+        emailVerified: Boolean(input.emailVerified),
+        username,
+        authProvider: 'google',
+        googleSub: sub,
+        role: input.emailVerified && isReservedAdminEmail(email) ? 'admin' : 'user',
+        rememberMe: input.rememberMe !== false,
+        passwordHash: '',
+        salt: '',
+        createdAt: now,
+        lastLoginAt: now,
+      };
+
+      const profile: UserProfile = {
+        uid,
+        username,
+        avatarUrl: input.picture || DEFAULT_AVATAR,
+        language: 'ru',
+        theme: 'dark',
+        marketingNotifications: true,
+        promo100Claimed: false,
+        secretBonusClaimed: false,
+        updatedAt: now,
+      };
+
+      state.users[uid] = storedUser;
+      state.profiles[uid] = profile;
+
+      const totalRegistered = Object.keys(state.users).length;
+      state.siteSettings.registeredUsersCount = Math.max(
+        state.siteSettings.registeredUsersCount + 1,
+        totalRegistered
+      );
+      if (
+        state.siteSettings.registeredUsersCount >= (state.siteSettings.secretTargetUsers || 100) &&
+        state.siteSettings.completedOrdersCount >= (state.siteSettings.secretTargetOrders || 100)
+      ) {
+        state.siteSettings.secretBonusUnlocked = true;
+      }
+      state.siteSettings.updatedAt = now;
+
+      saveDb();
+      return { user: storedUser, profile, isNew: true };
+    },
+
+    upsertRobloxOAuthUser(input: {
+      sub: string;
+      preferredUsername: string;
+      name?: string;
+      picture?: string;
+      rememberMe?: boolean;
+    }): { user: StoredUserRecord; profile: UserProfile; isNew: boolean } {
+      const robloxUserId = String(input.sub || '').trim();
+      const robloxUsername = String(input.preferredUsername || input.name || '').trim();
+      if (!robloxUserId || !robloxUsername) {
+        throw new Error('Roblox не вернул данные профиля.');
+      }
+
+      const now = new Date().toISOString();
+      const existing = Object.values(state.users).find(
+        (u) =>
+          u.robloxUserId === robloxUserId ||
+          u.robloxUsername?.toLowerCase() === robloxUsername.toLowerCase()
+      );
+
+      if (existing) {
+        existing.robloxUserId = robloxUserId;
+        existing.robloxUsername = robloxUsername;
+        existing.lastLoginAt = now;
+        existing.rememberMe = input.rememberMe !== false;
+        if (!state.profiles[existing.uid]) {
+          state.profiles[existing.uid] = {
+            uid: existing.uid,
+            username: existing.username,
+            avatarUrl: input.picture || DEFAULT_AVATAR,
+            robloxUsername,
+            robloxUserId,
+            language: 'ru',
+            theme: 'dark',
+            marketingNotifications: true,
+            promo100Claimed: false,
+            secretBonusClaimed: false,
+            updatedAt: now,
+          };
+        } else {
+          state.profiles[existing.uid].robloxUsername = robloxUsername;
+          state.profiles[existing.uid].robloxUserId = robloxUserId;
+          if (input.picture && state.profiles[existing.uid].avatarUrl === DEFAULT_AVATAR) {
+            state.profiles[existing.uid].avatarUrl = input.picture;
+          }
+          state.profiles[existing.uid].updatedAt = now;
+        }
+        saveDb();
+        return { user: existing, profile: state.profiles[existing.uid], isNew: false };
+      }
+
+      const uid = genId('u');
+      const displayName = String(input.name || robloxUsername).trim().slice(0, 32) || robloxUsername;
+      const storedUser: StoredUserRecord = {
+        uid,
+        email: `roblox_${robloxUserId}@roblox.starpay.local`,
+        emailVerified: true,
+        username: displayName,
+        authProvider: 'roblox',
+        robloxUserId,
+        robloxUsername,
+        role: 'user',
+        rememberMe: input.rememberMe !== false,
+        passwordHash: '',
+        salt: '',
+        createdAt: now,
+        lastLoginAt: now,
+      };
+
+      const profile: UserProfile = {
+        uid,
+        username: displayName,
+        avatarUrl: input.picture || DEFAULT_AVATAR,
+        robloxUsername,
+        robloxUserId,
+        language: 'ru',
+        theme: 'dark',
+        marketingNotifications: true,
+        promo100Claimed: false,
+        secretBonusClaimed: false,
+        updatedAt: now,
+      };
+
+      state.users[uid] = storedUser;
+      state.profiles[uid] = profile;
+
+      const totalRegistered = Object.keys(state.users).length;
+      state.siteSettings.registeredUsersCount = Math.max(
+        state.siteSettings.registeredUsersCount + 1,
+        totalRegistered
+      );
+      if (
+        state.siteSettings.registeredUsersCount >= (state.siteSettings.secretTargetUsers || 100) &&
+        state.siteSettings.completedOrdersCount >= (state.siteSettings.secretTargetOrders || 100)
+      ) {
+        state.siteSettings.secretBonusUnlocked = true;
+      }
+      state.siteSettings.updatedAt = now;
+
+      saveDb();
+      return { user: storedUser, profile, isNew: true };
+    },
+
+    upsertTelegramUser(input: {
+      telegramId: string;
+      username?: string;
+      firstName?: string;
+      lastName?: string;
+      photoUrl?: string;
+      rememberMe?: boolean;
+    }): { user: StoredUserRecord; profile: UserProfile; isNew: boolean } {
+      const telegramId = String(input.telegramId || '').trim();
+      if (!/^\d{1,24}$/.test(telegramId)) {
+        throw new Error('Некорректный Telegram ID.');
+      }
+
+      const now = new Date().toISOString();
+      const tgUsername = String(input.username || '').trim().replace(/^@/, '');
+      const fullName = [input.firstName, input.lastName].filter(Boolean).join(' ').trim();
+      const displayName = (fullName || (tgUsername ? `@${tgUsername}` : `TG_${telegramId}`)).slice(0, 32);
+
+      const existing = Object.values(state.users).find((u) => u.telegramId === telegramId);
+      if (existing) {
+        if (tgUsername) existing.telegramUsername = tgUsername;
+        existing.lastLoginAt = now;
+        existing.rememberMe = input.rememberMe !== false;
+        if (!state.profiles[existing.uid]) {
+          state.profiles[existing.uid] = {
+            uid: existing.uid,
+            username: existing.username,
+            avatarUrl: input.photoUrl || DEFAULT_AVATAR,
+            language: 'ru',
+            theme: 'dark',
+            marketingNotifications: true,
+            promo100Claimed: false,
+            secretBonusClaimed: false,
+            updatedAt: now,
+          };
+        } else if (input.photoUrl && state.profiles[existing.uid].avatarUrl === DEFAULT_AVATAR) {
+          state.profiles[existing.uid].avatarUrl = input.photoUrl;
+          state.profiles[existing.uid].updatedAt = now;
+        }
+        saveDb();
+        return { user: existing, profile: state.profiles[existing.uid], isNew: false };
+      }
+
+      const uid = genId('u');
+      const storedUser: StoredUserRecord = {
+        uid,
+        email: `tg_${telegramId}@telegram.starpay.local`,
+        emailVerified: true,
+        username: displayName,
+        authProvider: 'telegram',
+        telegramId,
+        ...(tgUsername ? { telegramUsername: tgUsername } : {}),
+        role: 'user',
+        rememberMe: input.rememberMe !== false,
+        passwordHash: '',
+        salt: '',
+        createdAt: now,
+        lastLoginAt: now,
+      };
+
+      const profile: UserProfile = {
+        uid,
+        username: displayName,
+        avatarUrl: input.photoUrl || DEFAULT_AVATAR,
+        language: 'ru',
+        theme: 'dark',
+        marketingNotifications: true,
+        promo100Claimed: false,
+        secretBonusClaimed: false,
+        updatedAt: now,
+      };
+
+      state.users[uid] = storedUser;
+      state.profiles[uid] = profile;
+
+      const totalRegistered = Object.keys(state.users).length;
+      state.siteSettings.registeredUsersCount = Math.max(
+        state.siteSettings.registeredUsersCount + 1,
+        totalRegistered
+      );
+      if (
+        state.siteSettings.registeredUsersCount >= (state.siteSettings.secretTargetUsers || 100) &&
+        state.siteSettings.completedOrdersCount >= (state.siteSettings.secretTargetOrders || 100)
+      ) {
+        state.siteSettings.secretBonusUnlocked = true;
+      }
+      state.siteSettings.updatedAt = now;
+
+      saveDb();
+      return { user: storedUser, profile, isNew: true };
     },
 
     getPublicBootstrap(supportTelegramOverride?: string) {

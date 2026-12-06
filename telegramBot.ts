@@ -68,6 +68,7 @@ interface TelegramUser {
   id: number;
   is_bot?: boolean;
   first_name?: string;
+  last_name?: string;
   username?: string;
 }
 
@@ -163,6 +164,28 @@ export function createTelegramBotService(options: {
   let renderWebhookRecheckScheduled = false;
 
   let pendingLinkCode: { code: string; expiresAt: number } | null = null;
+  const pendingBrowserLogins = new Map<
+    string,
+    {
+      claimSecret: string;
+      expiresAt: number;
+      authorizedUser?: {
+        telegramId: string;
+        username?: string;
+        firstName?: string;
+        lastName?: string;
+      };
+    }
+  >();
+
+  function pruneExpiredBrowserLogins() {
+    const now = Date.now();
+    for (const [key, entry] of pendingBrowserLogins.entries()) {
+      if (now >= entry.expiresAt) {
+        pendingBrowserLogins.delete(key);
+      }
+    }
+  }
 
   function readSavedConfig(): Partial<TelegramConfigRecord> {
     if (!fs.existsSync(configPath)) return {};
@@ -443,6 +466,43 @@ export function createTelegramBotService(options: {
 
     const [rawCmd, arg1 = ''] = rawText.split(/\s+/);
     const cmd = rawCmd.toLowerCase().split('@')[0];
+
+    if (cmd === '/start' && arg1.startsWith('login_')) {
+      pruneExpiredBrowserLogins();
+      const nonce = arg1.slice('login_'.length).trim();
+      const pending = pendingBrowserLogins.get(nonce);
+      if (pending && Date.now() < pending.expiresAt && msg.from && !msg.from.is_bot) {
+        pending.authorizedUser = {
+          telegramId: String(msg.from.id),
+          username: msg.from.username || '',
+          firstName: msg.from.first_name || '',
+          lastName: msg.from.last_name || '',
+        };
+        await callApi(token, 'sendMessage', {
+          chat_id: chatId,
+          text:
+            `✅ <b>Вход в StarPay подтверждён!</b>\n\n` +
+            `Вернитесь в браузер — ваш аккаунт откроется автоматически через пару секунд.`,
+          parse_mode: 'HTML',
+          ...(isValidHttpsMiniAppUrl(cfg.miniAppUrl)
+            ? {
+                reply_markup: {
+                  inline_keyboard: [
+                    [{ text: '🚀 Открыть StarPay', web_app: { url: cfg.miniAppUrl } }],
+                  ],
+                },
+              }
+            : {}),
+        });
+        return;
+      }
+
+      await callApi(token, 'sendMessage', {
+        chat_id: chatId,
+        text: '⌛ Ссылка для входа устарела или уже использована. Запросите новую в окне входа на сайте StarPay.',
+      });
+      return;
+    }
 
     if (cmd === '/adminlink' || cmd === '/link') {
       const provided = arg1.trim().toUpperCase();
@@ -868,6 +928,66 @@ export function createTelegramBotService(options: {
     }
   }
 
+  function createBrowserLoginSession(): {
+    nonce: string;
+    claimSecret: string;
+    botUsername: string;
+    botUrl: string;
+    expiresInSec: number;
+  } {
+    pruneExpiredBrowserLogins();
+    const cfg = getConfig();
+    if (!cfg.botToken || !botInfo?.username) {
+      throw new Error('Telegram-бот ещё не подключён.');
+    }
+    const nonce = crypto.randomBytes(12).toString('hex');
+    const claimSecret = crypto.randomBytes(24).toString('hex');
+    pendingBrowserLogins.set(nonce, {
+      claimSecret,
+      expiresAt: Date.now() + 5 * 60 * 1000,
+    });
+    return {
+      nonce,
+      claimSecret,
+      botUsername: botInfo.username,
+      botUrl: `https://t.me/${botInfo.username}?start=login_${nonce}`,
+      expiresInSec: 300,
+    };
+  }
+
+  function consumeBrowserLoginSession(
+    nonce: string,
+    claimSecret: string
+  ):
+    | { status: 'pending' }
+    | { status: 'expired' }
+    | {
+        status: 'ready';
+        user: {
+          telegramId: string;
+          username?: string;
+          firstName?: string;
+          lastName?: string;
+        };
+      } {
+    pruneExpiredBrowserLogins();
+    const entry = pendingBrowserLogins.get(nonce);
+    if (!entry || Date.now() >= entry.expiresAt) {
+      pendingBrowserLogins.delete(nonce);
+      return { status: 'expired' };
+    }
+    const a = Buffer.from(claimSecret);
+    const b = Buffer.from(entry.claimSecret);
+    if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) {
+      return { status: 'expired' };
+    }
+    if (!entry.authorizedUser) {
+      return { status: 'pending' };
+    }
+    pendingBrowserLogins.delete(nonce);
+    return { status: 'ready', user: entry.authorizedUser };
+  }
+
   return {
     getConfig,
     saveConfig,
@@ -876,6 +996,8 @@ export function createTelegramBotService(options: {
     stopPolling,
     handleWebhookUpdate,
     generateAdminLinkCode,
+    createBrowserLoginSession,
+    consumeBrowserLoginSession,
     notifyAdmin,
     sendTestNotification,
     isValidHttpsMiniAppUrl,

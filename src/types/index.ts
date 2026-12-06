@@ -36,7 +36,9 @@ export interface UserRecord {
   email: string;
   emailVerified: boolean;
   username: string;
-  authProvider: 'google' | 'email' | 'roblox';
+  authProvider: 'google' | 'email' | 'roblox' | 'telegram';
+  robloxUsername?: string;
+  telegramUsername?: string;
   role: 'user' | 'admin';
   rememberMe?: boolean;
   createdAt: any;
