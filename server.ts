@@ -10,6 +10,7 @@ import { initializeApp, getApps, getApp } from 'firebase-admin/app';
 import { getAuth, type DecodedIdToken } from 'firebase-admin/auth';
 import { GoogleGenAI } from '@google/genai';
 import firebaseConfig from './firebase-applet-config.json' with { type: 'json' };
+import { createTelegramBotService, type TelegramDeliveryMode, type TelegramNotifyEvent } from './telegramBot.ts';
 
 const PORT = Number(process.env.PORT || 3000);
 const ROOT_DIR = process.cwd();
@@ -267,6 +268,11 @@ function getPaymentConfig(): PaymentConfigRecord {
   };
 }
 
+const telegramBot = createTelegramBotService({
+  privateDataDir: PRIVATE_DATA_DIR,
+  getSupportTelegram: () => getPaymentConfig().supportTelegram,
+});
+
 // --- Express Auth Middlewares ---
 async function requireAuth(req: AuthRequest, res: Response, next: NextFunction) {
   const authHeader = req.headers.authorization;
@@ -329,6 +335,7 @@ app.get('/api/config/public', (_req, res) => {
   res.json({
     supportTelegram: cfg.supportTelegram,
     robloxOAuthConfigured: Boolean(process.env.ROBLOX_CLIENT_ID && process.env.ROBLOX_CLIENT_SECRET),
+    telegramBotUsername: telegramBot.getStatus().botUsername || '',
     demoMode: false,
   });
 });
@@ -622,6 +629,134 @@ app.post('/api/admin/backup', requireAuth, requireAdmin2FA, (req: AuthRequest, r
   res.json(snapshot);
 });
 
+// --- Telegram Bot & Notifications ---
+app.post('/api/telegram/notify', requireAuth, async (req: AuthRequest, res) => {
+  if (!req.user) return;
+  if (!checkRateLimit(`tg-notify:${req.user.uid}`, 25, 60_000)) {
+    res.status(429).json({ error: 'Too many notifications.' });
+    return;
+  }
+
+  const rawEvent = String(req.body?.event || '').trim();
+  const userEmail = String(req.user.email || req.body?.userEmail || '').trim().slice(0, 120);
+
+  let eventPayload: TelegramNotifyEvent | null = null;
+  if (rawEvent === 'order_new') {
+    const orderNumber = String(req.body?.orderNumber || '').trim().slice(0, 64);
+    const robloxUsername = String(req.body?.robloxUsername || '').trim().slice(0, 40);
+    const totalRobux = Number(req.body?.totalRobux || 0);
+    const totalPriceUzs = Number(req.body?.totalPriceUzs || 0);
+    const paymentMethod = String(req.body?.paymentMethod || 'paynet').trim().slice(0, 32);
+    if (orderNumber && robloxUsername) {
+      eventPayload = {
+        event: 'order_new',
+        orderNumber,
+        robloxUsername,
+        totalRobux: Number.isFinite(totalRobux) ? totalRobux : 0,
+        totalPriceUzs: Number.isFinite(totalPriceUzs) ? totalPriceUzs : 0,
+        paymentMethod,
+        userEmail,
+      };
+    }
+  } else if (rawEvent === 'order_receipt') {
+    const orderNumber = String(req.body?.orderNumber || '').trim().slice(0, 64);
+    const fileName = String(req.body?.fileName || '').trim().slice(0, 120);
+    const amountLabel = String(req.body?.amountLabel || '').trim().slice(0, 64);
+    const paymentMethod = String(req.body?.paymentMethod || '').trim().slice(0, 32);
+    if (orderNumber) {
+      eventPayload = {
+        event: 'order_receipt',
+        orderNumber,
+        fileName,
+        amountLabel,
+        paymentMethod,
+        userEmail,
+      };
+    }
+  } else if (rawEvent === 'promo_created') {
+    const promoCode = String(req.body?.promoCode || '').trim().slice(0, 32);
+    const discountPercent = Number(req.body?.discountPercent || 0);
+    const minOrderRobux = Number(req.body?.minOrderRobux || 40);
+    if (promoCode) {
+      eventPayload = {
+        event: 'promo_created',
+        promoCode,
+        discountPercent: Number.isFinite(discountPercent) ? discountPercent : 0,
+        minOrderRobux: Number.isFinite(minOrderRobux) ? minOrderRobux : 40,
+        userEmail,
+      };
+    }
+  } else if (rawEvent === 'promo_withdrawal') {
+    const promoCode = String(req.body?.promoCode || '').trim().slice(0, 32);
+    const robloxUsername = String(req.body?.robloxUsername || '').trim().slice(0, 40);
+    const amountRobux = Number(req.body?.amountRobux || 0);
+    if (promoCode && robloxUsername && Number.isFinite(amountRobux) && amountRobux > 0) {
+      eventPayload = {
+        event: 'promo_withdrawal',
+        promoCode,
+        robloxUsername,
+        amountRobux,
+        userEmail,
+      };
+    }
+  }
+
+  if (!eventPayload) {
+    res.status(400).json({ error: 'Invalid Telegram notification payload.' });
+    return;
+  }
+
+  const sent = await telegramBot.notifyAdmin(eventPayload);
+  res.json({ ok: true, sent });
+});
+
+app.post('/api/telegram/webhook', async (req, res) => {
+  const secret = String(req.headers['x-telegram-bot-api-secret-token'] || '');
+  const result = await telegramBot.handleWebhookUpdate(req.body, secret);
+  res.status(result.status).json({ ok: result.ok });
+});
+
+app.get('/api/admin/telegram', requireAuth, requireAdmin2FA, (_req: AuthRequest, res) => {
+  res.json(telegramBot.getStatus());
+});
+
+app.post('/api/admin/telegram/config', requireAuth, requireAdmin2FA, async (req: AuthRequest, res) => {
+  const newToken = typeof req.body?.botToken === 'string' ? req.body.botToken.trim() : '';
+  const adminChatId = typeof req.body?.adminChatId === 'string' ? req.body.adminChatId.trim().slice(0, 64) : undefined;
+  const miniAppUrl = typeof req.body?.miniAppUrl === 'string' ? req.body.miniAppUrl.trim().slice(0, 256) : undefined;
+  const rawMode = typeof req.body?.deliveryMode === 'string' ? req.body.deliveryMode.trim() : undefined;
+  const deliveryMode: TelegramDeliveryMode | undefined =
+    rawMode === 'auto' || rawMode === 'webhook' || rawMode === 'polling' ? rawMode : undefined;
+
+  if (miniAppUrl && !telegramBot.isValidHttpsMiniAppUrl(miniAppUrl)) {
+    res.status(400).json({ error: 'Mini App URL должен начинаться с https:// и указывать на публичный адрес.' });
+    return;
+  }
+
+  telegramBot.saveConfig({
+    ...(newToken ? { botToken: newToken } : {}),
+    ...(adminChatId !== undefined ? { adminChatId } : {}),
+    ...(miniAppUrl !== undefined ? { miniAppUrl } : {}),
+    ...(deliveryMode !== undefined ? { deliveryMode } : {}),
+  });
+
+  const status = await telegramBot.startOrRefresh();
+  res.json(status);
+});
+
+app.post('/api/admin/telegram/link-code', requireAuth, requireAdmin2FA, (_req: AuthRequest, res) => {
+  res.json(telegramBot.generateAdminLinkCode());
+});
+
+app.post('/api/admin/telegram/test', requireAuth, requireAdmin2FA, async (_req: AuthRequest, res) => {
+  const result = await telegramBot.sendTestNotification();
+  if (!result.ok) {
+    res.status(400).json(result);
+    return;
+  }
+  res.json(result);
+});
+
 // --- StarPay AI Support Assistant (@google/genai, server-side) ---
 app.post('/api/ai/support', async (req, res) => {
   const clientIp = req.ip || 'unknown';
@@ -829,6 +964,7 @@ async function startServer() {
 
   httpServer.listen(PORT, '0.0.0.0', () => {
     console.log(`StarPay server listening on http://0.0.0.0:${PORT}`);
+    void telegramBot.startOrRefresh();
   });
 }
 

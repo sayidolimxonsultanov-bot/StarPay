@@ -76,9 +76,10 @@ export function SupportPage({ onOpenAi }: { onOpenAi: () => void }) {
 }
 
 export function ExtraSupportPage() {
-  const { siteSettings, navigate, t } = useApp();
+  const { siteSettings, navigate, t, telegramBotUsername } = useApp();
   const handle = (siteSettings.supportTelegram || '@robuxuz_support').replace(/^@/, '');
   const telegramUrl = `https://t.me/${handle}`;
+  const botUrl = telegramBotUsername ? `https://t.me/${telegramBotUsername.replace(/^@/, '')}` : '';
 
   return (
     <div className="max-w-2xl mx-auto px-4 sm:px-6 py-12">
@@ -92,7 +93,7 @@ export function ExtraSupportPage() {
         <div>
           <h1 className="font-display text-3xl font-extrabold">{t('nav_extra_support')}</h1>
           <p className="mt-2 text-sm text-slate-300 max-w-md mx-auto">
-            Официальный рабочий аккаунт поддержки магазина StarPay для обращений по заказам и чекам.
+            Официальный рабочий аккаунт поддержки и Telegram-бот магазина StarPay для заказов и чеков.
           </p>
         </div>
 
@@ -101,6 +102,18 @@ export function ExtraSupportPage() {
         </div>
 
         <div className="flex flex-wrap justify-center gap-3">
+          {botUrl && (
+            <a
+              href={botUrl}
+              target="_blank"
+              rel="noreferrer"
+              className="inline-flex items-center gap-2 px-7 py-3.5 rounded-2xl bg-gradient-to-r from-[#2E7472] to-teal-500 hover:brightness-110 text-white font-display font-bold text-sm shadow-lg"
+            >
+              <Send className="w-4 h-4" />
+              <span>Открыть Telegram-бота (@{telegramBotUsername.replace(/^@/, '')})</span>
+            </a>
+          )}
+
           <a
             href={telegramUrl}
             target="_blank"
@@ -108,7 +121,7 @@ export function ExtraSupportPage() {
             className="inline-flex items-center gap-2 px-7 py-3.5 rounded-2xl bg-sky-500 hover:bg-sky-400 text-slate-950 font-display font-bold text-sm shadow-lg"
           >
             <Send className="w-4 h-4" />
-            <span>Написать в Telegram</span>
+            <span>Написать в поддержку</span>
           </a>
 
           <button

@@ -1,6 +1,7 @@
 import { useState, useEffect } from 'react';
 import { X, Mail, Lock, User as UserIcon, CheckCircle2, AlertCircle, ExternalLink } from 'lucide-react';
 import { useApp } from '../context/AppContext';
+import { formatFirebaseAuthError, isEmailAuthDisabledError } from '../lib/firebase';
 
 export function AuthModal() {
   const {
@@ -12,7 +13,9 @@ export function AuthModal() {
     sendPasswordReset,
     t,
     pushToast,
+    inTelegramMiniApp,
   } = useApp();
+  const [tgHintOpen, setTgHintOpen] = useState(false);
 
   const [mode, setMode] = useState<'login' | 'register' | 'reset'>('login');
   const [username, setUsername] = useState('');
@@ -22,6 +25,7 @@ export function AuthModal() {
   const [rememberMe, setRememberMe] = useState(true);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
+  const [emailDisabledFallback, setEmailDisabledFallback] = useState(false);
   const [infoMsg, setInfoMsg] = useState('');
   const [robloxConfigured, setRobloxConfigured] = useState(false);
 
@@ -37,12 +41,19 @@ export function AuthModal() {
 
   const handleGoogle = async () => {
     setError('');
+    setEmailDisabledFallback(false);
+    setInfoMsg('');
     setBusy(true);
     try {
       await signInWithGoogle(rememberMe);
       pushToast('Успешный вход через Google', undefined, 'success');
-    } catch (err: any) {
-      setError(err?.message || 'Ошибка входа через Google');
+    } catch (err: unknown) {
+      if (inTelegramMiniApp) {
+        setTgHintOpen(true);
+        setError('Встроенный браузер Telegram может блокировать всплывающее окно Google. Откройте сайт во внешнем браузере или войдите по Email.');
+      } else {
+        setError(formatFirebaseAuthError(err));
+      }
     } finally {
       setBusy(false);
     }
@@ -59,19 +70,21 @@ export function AuthModal() {
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setError('');
+    setEmailDisabledFallback(false);
     setInfoMsg('');
 
     if (mode === 'reset') {
       if (!email.trim()) {
-        setError('Введите email для восстановления пароля.');
+        setError('Введите Email для восстановления пароля.');
         return;
       }
       setBusy(true);
       try {
         await sendPasswordReset(email);
         setInfoMsg('Письмо для сброса пароля отправлено на вашу почту.');
-      } catch (err: any) {
-        setError(err?.message || 'Не удалось отправить письмо для сброса пароля.');
+      } catch (err: unknown) {
+        setEmailDisabledFallback(isEmailAuthDisabledError(err));
+        setError(formatFirebaseAuthError(err));
       } finally {
         setBusy(false);
       }
@@ -96,11 +109,12 @@ export function AuthModal() {
         await signUpWithEmail(username, email, password, rememberMe);
         pushToast(
           'Аккаунт создан!',
-          'Мы отправили письмо для подтверждения вашей почты.',
+          'Добро пожаловать в StarPay.',
           'success'
         );
-      } catch (err: any) {
-        setError(err?.message || 'Ошибка регистрации');
+      } catch (err: unknown) {
+        setEmailDisabledFallback(isEmailAuthDisabledError(err));
+        setError(formatFirebaseAuthError(err));
       } finally {
         setBusy(false);
       }
@@ -112,8 +126,9 @@ export function AuthModal() {
     try {
       await signInWithEmail(email, password, rememberMe);
       pushToast('С возвращением в StarPay!', undefined, 'success');
-    } catch (err: any) {
-      setError(err?.message || 'Неверный email или пароль');
+    } catch (err: unknown) {
+      setEmailDisabledFallback(isEmailAuthDisabledError(err));
+      setError(formatFirebaseAuthError(err));
     } finally {
       setBusy(false);
     }
@@ -138,21 +153,24 @@ export function AuthModal() {
             : t('auth_forgot')}
         </h2>
         <p className="text-xs text-slate-500 dark:text-slate-400 mb-5">
-          Не вводите настоящий пароль от Gmail или Roblox — используйте отдельный пароль для StarPay.
+          Рекомендуем мгновенный вход через Google в 1 клик. Для входа по почте используйте отдельный пароль (не от Gmail или Roblox).
         </p>
 
-        {/* Social & OAuth Buttons */}
+        {/* Primary Social & OAuth Buttons */}
         <div className="space-y-2.5 mb-5">
           <button
             type="button"
             disabled={busy}
             onClick={handleGoogle}
-            className="w-full py-2.5 px-4 rounded-xl border border-slate-300 dark:border-white/15 bg-slate-50 dark:bg-white/5 hover:bg-slate-100 dark:hover:bg-white/10 text-sm font-semibold text-slate-900 dark:text-white flex items-center justify-center gap-2.5 transition-colors cursor-pointer"
+            className="w-full py-3 px-4 rounded-xl bg-gradient-to-r from-[#2E7472] to-teal-600 hover:brightness-110 text-sm font-bold text-white flex items-center justify-center gap-2.5 shadow-lg shadow-teal-600/20 transition-all disabled:opacity-50 cursor-pointer"
           >
             <span className="w-5 h-5 rounded-full bg-white text-slate-900 font-bold text-xs flex items-center justify-center shadow-xs">
               G
             </span>
             <span>{t('auth_google')}</span>
+            <span className="text-[10px] font-semibold uppercase tracking-wide px-2 py-0.5 rounded-md bg-white/20 text-white">
+              Быстро
+            </span>
           </button>
 
           <button
@@ -164,6 +182,27 @@ export function AuthModal() {
             <ExternalLink className="w-4 h-4 text-teal-500" />
             <span>{t('auth_roblox')}</span>
           </button>
+
+          {(inTelegramMiniApp || tgHintOpen) && (
+            <div className="p-3 rounded-xl border border-sky-500/25 bg-sky-500/10 text-xs text-sky-700 dark:text-sky-200 flex items-center justify-between gap-2">
+              <span>Если вход через Google заблокирован внутри Telegram, откройте сайт во внешнем браузере.</span>
+              <button
+                type="button"
+                onClick={() => {
+                  const tg = window.Telegram?.WebApp;
+                  if (tg?.openLink) {
+                    tg.openLink(window.location.href);
+                  } else {
+                    navigator.clipboard?.writeText(window.location.href);
+                    pushToast('Ссылка скопирована', 'Откройте её в браузере', 'info');
+                  }
+                }}
+                className="shrink-0 px-2.5 py-1 rounded-lg bg-sky-500/20 hover:bg-sky-500/30 font-semibold cursor-pointer"
+              >
+                В браузер
+              </button>
+            </div>
+          )}
         </div>
 
         <div className="flex items-center gap-2 mb-5">
@@ -179,6 +218,7 @@ export function AuthModal() {
             onClick={() => {
               setMode('login');
               setError('');
+              setEmailDisabledFallback(false);
               setInfoMsg('');
             }}
             className={`flex-1 py-1.5 rounded-lg text-xs font-semibold cursor-pointer ${
@@ -194,6 +234,7 @@ export function AuthModal() {
             onClick={() => {
               setMode('register');
               setError('');
+              setEmailDisabledFallback(false);
               setInfoMsg('');
             }}
             className={`flex-1 py-1.5 rounded-lg text-xs font-semibold cursor-pointer ${
@@ -207,9 +248,24 @@ export function AuthModal() {
         </div>
 
         {error && (
-          <div className="mb-4 p-3 rounded-xl bg-rose-500/10 border border-rose-500/25 text-xs text-rose-500 flex items-start gap-2">
-            <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
-            <span>{error}</span>
+          <div className="mb-4 p-3 rounded-xl bg-rose-500/10 border border-rose-500/25 text-xs text-rose-500 space-y-2">
+            <div className="flex items-start gap-2">
+              <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
+              <span>{error}</span>
+            </div>
+            {emailDisabledFallback && (
+              <button
+                type="button"
+                disabled={busy}
+                onClick={handleGoogle}
+                className="w-full py-2 px-3 rounded-lg bg-teal-600 hover:bg-teal-500 text-white font-semibold text-xs flex items-center justify-center gap-2 cursor-pointer"
+              >
+                <span className="w-4 h-4 rounded-full bg-white text-slate-900 font-bold text-[10px] flex items-center justify-center">
+                  G
+                </span>
+                <span>Войти через Google сейчас</span>
+              </button>
+            )}
           </div>
         )}
 

@@ -1,0 +1,25 @@
+services:
+  - type: web
+    name: starpay
+    runtime: node
+    plan: free
+    buildCommand: npm install --include=dev && npm run build
+    startCommand: npm start
+    healthCheckPath: /api/health
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: NODE_VERSION
+        value: 22.20.0
+      - key: TELEGRAM_DELIVERY_MODE
+        value: auto
+      - key: TELEGRAM_BOT_TOKEN
+        sync: false
+      - key: TELEGRAM_ADMIN_CHAT_ID
+        value: ""
+      - key: TELEGRAM_WEBHOOK_SECRET
+        value: ""
+      - key: ADMIN_PASSCODE
+        value: ""
+      - key: GEMINI_API_KEY
+        value: ""

@@ -7,6 +7,11 @@ const INTRO_DURATION_MS = 1500;
 
 export function IntroSplash() {
   const [visible, setVisible] = useState(() => {
+    const hasDeepTab =
+      typeof window !== 'undefined' &&
+      (new URLSearchParams(window.location.search).has('tab') ||
+        window.location.pathname === '/admin');
+    if (hasDeepTab) return false;
     return !sessionStorage.getItem(INTRO_STORAGE_KEY);
   });
 

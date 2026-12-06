@@ -11,6 +11,7 @@ import { collection, doc, setDoc, updateDoc, serverTimestamp } from 'firebase/fi
 import { db } from '../lib/firebase';
 import { useApp } from '../context/AppContext';
 import { formatUzs } from '../lib/pricing';
+import { sendTelegramNotify } from '../lib/telegram';
 import { ORDER_STATUS_LABELS, STATUS_ORDER } from '../i18n/translations';
 import { SecureFilePreview } from './SecureFilePreview';
 
@@ -65,6 +66,11 @@ export function OrdersPage() {
       if (wsSocket && wsSocket.readyState === WebSocket.OPEN) {
         wsSocket.send(JSON.stringify({ type: 'order:receipt', orderNumber }));
       }
+      void sendTelegramNotify(getIdToken, {
+        event: 'order_receipt',
+        orderNumber,
+        fileName: uploaded.fileName,
+      });
       pushToast('Чек прикреплён', `Заказ ${orderNumber} отправлен на проверку`, 'success');
     } catch (err: any) {
       pushToast('Ошибка загрузки чека', err?.message, 'error');

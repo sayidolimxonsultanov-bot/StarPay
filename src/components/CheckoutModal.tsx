@@ -24,6 +24,7 @@ import {
 } from 'firebase/firestore';
 import { db, handleFirestoreError, OperationType } from '../lib/firebase';
 import { useApp } from '../context/AppContext';
+import { sendTelegramNotify } from '../lib/telegram';
 import {
   calculateOrderPricing,
   calculateRobuxFromBudgetUzs,
@@ -369,10 +370,18 @@ export function CheckoutModal() {
         createdAt: serverTimestamp(),
       });
 
-      // Notify admins over WebSocket
+      // Notify admins over WebSocket & Telegram
       if (wsSocket && wsSocket.readyState === WebSocket.OPEN) {
         wsSocket.send(JSON.stringify({ type: 'order:new', orderNumber }));
       }
+      void sendTelegramNotify(getIdToken, {
+        event: 'order_new',
+        orderNumber,
+        robloxUsername: robloxUser.username,
+        totalRobux: pricing.totalRobux,
+        totalPriceUzs: pricing.finalPriceUzs,
+        paymentMethod,
+      });
 
       // Fetch payment requisites securely
       const token = await getIdToken();
@@ -485,6 +494,13 @@ export function CheckoutModal() {
       if (wsSocket && wsSocket.readyState === WebSocket.OPEN) {
         wsSocket.send(JSON.stringify({ type: 'order:receipt', orderNumber: createdOrderNumber }));
       }
+      void sendTelegramNotify(getIdToken, {
+        event: 'order_receipt',
+        orderNumber: createdOrderNumber,
+        fileName: uploaded.fileName,
+        amountLabel: `${formatUzs(pricing.finalPriceUzs)} сум`,
+        paymentMethod,
+      });
 
       pushToast('Чек отправлен на проверку!', `Заказ ${createdOrderNumber}`, 'success');
       setStep('done');

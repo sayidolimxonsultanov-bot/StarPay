@@ -38,6 +38,12 @@ import {
   DEFAULT_SITE_SETTINGS,
   formatCurrencyPrice,
 } from '../lib/pricing';
+import {
+  getTelegramWebApp,
+  initTelegramMiniApp,
+  isTelegramMiniApp,
+  parseInitialTabFromUrl,
+} from '../lib/telegram';
 import { TRANSLATIONS } from '../i18n/translations';
 import type {
   Language,
@@ -103,6 +109,8 @@ interface AppContextValue {
   pushToast: (title: string, body?: string, type?: 'info' | 'success' | 'error') => void;
   wsSocket: WebSocket | null;
   wsEventTick: number;
+  inTelegramMiniApp: boolean;
+  telegramBotUsername: string;
 }
 
 const AppContext = createContext<AppContextValue | null>(null);
@@ -150,10 +158,9 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     return saved === 'USD' || saved === 'RUB' || saved === 'UZS' ? saved : 'UZS';
   });
 
-  const [activeTab, setActiveTab] = useState<NavTab>(() => {
-    if (window.location.pathname === '/admin') return 'admin';
-    return 'home';
-  });
+  const [activeTab, setActiveTab] = useState<NavTab>(() => parseInitialTabFromUrl());
+  const [inTelegramMiniApp] = useState<boolean>(() => isTelegramMiniApp());
+  const [telegramBotUsername, setTelegramBotUsername] = useState<string>('');
 
   const [siteSettings, setSiteSettings] = useState<SiteSettings>(DEFAULT_SITE_SETTINGS);
   const [promo100, setPromo100] = useState<PromotionRecord>(DEFAULT_PROMOTION_100);
@@ -256,24 +263,48 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
 
   const navigate = useCallback((tab: NavTab) => {
     setActiveTab(tab);
-    const nextPath = tab === 'admin' ? '/admin' : '/';
-    if (window.location.pathname !== nextPath) {
-      window.history.pushState({ tab }, '', nextPath);
+    const nextUrl = tab === 'admin' ? '/admin' : tab === 'home' ? '/' : `/?tab=${encodeURIComponent(tab)}`;
+    const currentUrl = `${window.location.pathname}${window.location.search}`;
+    if (currentUrl !== nextUrl) {
+      window.history.pushState({ tab }, '', nextUrl);
     }
     window.scrollTo({ top: 0, behavior: 'smooth' });
   }, []);
 
   useEffect(() => {
+    initTelegramMiniApp();
+    fetch('/api/config/public')
+      .then((r) => (r.ok ? r.json() : null))
+      .then((d) => {
+        if (d?.telegramBotUsername) {
+          setTelegramBotUsername(String(d.telegramBotUsername));
+        }
+      })
+      .catch(() => {});
+
     const onPopState = () => {
-      if (window.location.pathname === '/admin') {
-        setActiveTab('admin');
-      } else {
-        setActiveTab('home');
-      }
+      setActiveTab(parseInitialTabFromUrl());
     };
     window.addEventListener('popstate', onPopState);
     return () => window.removeEventListener('popstate', onPopState);
   }, []);
+
+  useEffect(() => {
+    const tg = getTelegramWebApp();
+    const backBtn = tg?.BackButton;
+    if (!backBtn) return;
+
+    const handleBack = () => navigate('home');
+    if (activeTab !== 'home') {
+      backBtn.show();
+      backBtn.onClick(handleBack);
+    } else {
+      backBtn.hide();
+    }
+    return () => {
+      backBtn.offClick(handleBack);
+    };
+  }, [activeTab, navigate]);
 
   const getIdToken = useCallback(async () => {
     if (!auth.currentUser) return null;
@@ -307,129 +338,171 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     setCheckoutModalOpen(false);
   }, []);
 
-  // Ensure user & store metadata exist in Firestore
+  const ensureUserLocksRef = useRef<Map<string, Promise<void>>>(new Map());
+
+  // Ensure user & store metadata exist in Firestore (serialized per uid to avoid create/update race)
   const ensureUserDocuments = useCallback(
     async (firebaseUser: User, provider: 'google' | 'email', customUsername?: string) => {
-      const userRef = doc(db, 'users', firebaseUser.uid);
-      const profileRef = doc(db, 'profiles', firebaseUser.uid);
-      const settingsRef = doc(db, 'site_settings', 'public');
-      const promoRef = doc(db, 'promotions', 'plus_100_robux');
+      const uid = firebaseUser.uid;
+      const previous = ensureUserLocksRef.current.get(uid);
 
-      const fallbackUsername = (
-        customUsername ||
-        firebaseUser.displayName ||
-        firebaseUser.email?.split('@')[0] ||
-        'Player'
-      )
-        .replace(/[^a-zA-Z0-9_\-а-яА-ЯёЁ\s]/g, '')
-        .trim()
-        .slice(0, 32) || 'Player';
+      const task = (async () => {
+        if (previous) {
+          await previous.catch(() => {});
+        }
 
-      let isNewUser = false;
-      const isVerifiedAdmin = Boolean(
-        firebaseUser.emailVerified &&
-          firebaseUser.email &&
-          ADMIN_EMAILS.includes(firebaseUser.email.toLowerCase())
-      );
+        const userRef = doc(db, 'users', uid);
+        const profileRef = doc(db, 'profiles', uid);
+        const settingsRef = doc(db, 'site_settings', 'public');
+        const promoRef = doc(db, 'promotions', 'plus_100_robux');
 
-      try {
-        const snap = await getDoc(userRef);
-        if (!snap.exists()) {
-          isNewUser = true;
-          await setDoc(userRef, {
-            uid: firebaseUser.uid,
-            email: firebaseUser.email || `${firebaseUser.uid}@robux.us`,
-            emailVerified: firebaseUser.emailVerified,
-            username: fallbackUsername,
-            authProvider: provider,
-            role: 'user',
-            rememberMe: true,
-            createdAt: serverTimestamp(),
-            lastLoginAt: serverTimestamp(),
-          });
-          if (isVerifiedAdmin) {
+        const rawUsername = (
+          customUsername ||
+          firebaseUser.displayName ||
+          firebaseUser.email?.split('@')[0] ||
+          'Player'
+        )
+          .replace(/[^a-zA-Z0-9_\-а-яА-ЯёЁ\s]/g, '')
+          .trim()
+          .slice(0, 32);
+        const fallbackUsername = rawUsername.length >= 2 ? rawUsername : 'Player';
+
+        const rawEmail = (firebaseUser.email || `${uid}@robux.us`).trim();
+        const safeEmail =
+          rawEmail.length >= 3 && rawEmail.length <= 254
+            ? rawEmail
+            : `${uid}@robux.us`.slice(0, 254);
+
+        const rawAvatar =
+          firebaseUser.photoURL || '/src/assets/images/avatar_gamer_uz_1796357150432.jpg';
+        const safeAvatarUrl =
+          rawAvatar.length <= 512
+            ? rawAvatar
+            : '/src/assets/images/avatar_gamer_uz_1796357150432.jpg';
+
+        let isNewUser = false;
+        const isVerifiedAdmin = Boolean(
+          firebaseUser.emailVerified &&
+            firebaseUser.email &&
+            ADMIN_EMAILS.includes(firebaseUser.email.toLowerCase())
+        );
+
+        try {
+          const snap = await getDoc(userRef);
+          if (!snap.exists()) {
+            isNewUser = true;
+            await setDoc(userRef, {
+              uid,
+              email: safeEmail,
+              emailVerified: firebaseUser.emailVerified,
+              username: fallbackUsername,
+              authProvider: provider,
+              role: 'user',
+              rememberMe: true,
+              createdAt: serverTimestamp(),
+              lastLoginAt: serverTimestamp(),
+            });
+            if (isVerifiedAdmin) {
+              await updateDoc(userRef, {
+                role: 'admin',
+                lastLoginAt: serverTimestamp(),
+              });
+            }
+          } else {
+            const existingData = snap.data() as Partial<UserRecord>;
             await updateDoc(userRef, {
-              role: 'admin',
+              emailVerified: firebaseUser.emailVerified,
+              ...(customUsername && existingData.username !== fallbackUsername
+                ? { username: fallbackUsername }
+                : {}),
+              ...(isVerifiedAdmin && existingData.role !== 'admin' ? { role: 'admin' } : {}),
               lastLoginAt: serverTimestamp(),
             });
           }
-        } else {
-          const existingData = snap.data() as Partial<UserRecord>;
-          await updateDoc(userRef, {
-            emailVerified: firebaseUser.emailVerified,
-            ...(isVerifiedAdmin && existingData.role !== 'admin' ? { role: 'admin' } : {}),
-            lastLoginAt: serverTimestamp(),
-          });
+        } catch (err) {
+          handleFirestoreError(err, OperationType.WRITE, `users/${uid}`);
         }
-      } catch (err) {
-        handleFirestoreError(err, OperationType.WRITE, `users/${firebaseUser.uid}`);
-      }
 
-      try {
-        const profSnap = await getDoc(profileRef);
-        if (!profSnap.exists()) {
-          await setDoc(profileRef, {
-            uid: firebaseUser.uid,
-            username: fallbackUsername,
-            avatarUrl: firebaseUser.photoURL || '/src/assets/images/avatar_gamer_uz_1796357150432.jpg',
-            language,
-            theme,
-            marketingNotifications: true,
-            promo100Claimed: false,
-            secretBonusClaimed: false,
-            updatedAt: serverTimestamp(),
-          });
-        }
-      } catch (err) {
-        handleFirestoreError(err, OperationType.WRITE, `profiles/${firebaseUser.uid}`);
-      }
-
-      // Initialize site_settings/public if missing, and increment registeredUsersCount on new signup
-      try {
-        await runTransaction(db, async (tx) => {
-          const sSnap = await tx.get(settingsRef);
-          if (!sSnap.exists()) {
-            tx.set(settingsRef, {
-              ...DEFAULT_SITE_SETTINGS,
-              registeredUsersCount: isNewUser ? 1 : 0,
+        try {
+          const profSnap = await getDoc(profileRef);
+          if (!profSnap.exists()) {
+            await setDoc(profileRef, {
+              uid,
+              username: fallbackUsername,
+              avatarUrl: safeAvatarUrl,
+              language,
+              theme,
+              marketingNotifications: true,
+              promo100Claimed: false,
+              secretBonusClaimed: false,
               updatedAt: serverTimestamp(),
             });
-          } else if (isNewUser) {
-            const current = sSnap.data() as SiteSettings;
-            const nextUsers = (current.registeredUsersCount || 0) + 1;
-            const shouldUnlock =
-              nextUsers >= (current.secretTargetUsers || 100) &&
-              (current.completedOrdersCount || 0) >= (current.secretTargetOrders || 100);
-            tx.update(settingsRef, {
-              registeredUsersCount: nextUsers,
-              secretBonusUnlocked: Boolean(current.secretBonusUnlocked || shouldUnlock),
+          } else if (customUsername && profSnap.data()?.username !== fallbackUsername) {
+            await updateDoc(profileRef, {
+              username: fallbackUsername,
               updatedAt: serverTimestamp(),
             });
           }
-        });
-      } catch {
-        // Non-blocking if settings transaction collides
-      }
+        } catch (err) {
+          handleFirestoreError(err, OperationType.WRITE, `profiles/${uid}`);
+        }
 
-      try {
-        const pSnap = await getDoc(promoRef);
-        if (!pSnap.exists() && isVerifiedAdmin) {
-          await setDoc(promoRef, {
-            ...DEFAULT_PROMOTION_100,
-            updatedAt: serverTimestamp(),
+        // Initialize site_settings/public if missing, and increment registeredUsersCount on new signup
+        try {
+          await runTransaction(db, async (tx) => {
+            const sSnap = await tx.get(settingsRef);
+            if (!sSnap.exists()) {
+              tx.set(settingsRef, {
+                ...DEFAULT_SITE_SETTINGS,
+                registeredUsersCount: isNewUser ? 1 : 0,
+                updatedAt: serverTimestamp(),
+              });
+            } else if (isNewUser) {
+              const current = sSnap.data() as SiteSettings;
+              const nextUsers = (current.registeredUsersCount || 0) + 1;
+              const shouldUnlock =
+                nextUsers >= (current.secretTargetUsers || 100) &&
+                (current.completedOrdersCount || 0) >= (current.secretTargetOrders || 100);
+              tx.update(settingsRef, {
+                registeredUsersCount: nextUsers,
+                secretBonusUnlocked: Boolean(current.secretBonusUnlocked || shouldUnlock),
+                updatedAt: serverTimestamp(),
+              });
+            }
           });
-        } else if (pSnap.exists() && isVerifiedAdmin) {
-          const pData = pSnap.data() as Partial<PromotionRecord>;
-          if (pData.oldPriceUzs === 73000 && pData.promoPriceUzs === 65000) {
-            await updateDoc(promoRef, {
-              oldPriceUzs: 75000,
-              promoPriceUzs: 67000,
+        } catch {
+          // Non-blocking if settings transaction collides
+        }
+
+        try {
+          const pSnap = await getDoc(promoRef);
+          if (!pSnap.exists() && isVerifiedAdmin) {
+            await setDoc(promoRef, {
+              ...DEFAULT_PROMOTION_100,
               updatedAt: serverTimestamp(),
             });
+          } else if (pSnap.exists() && isVerifiedAdmin) {
+            const pData = pSnap.data() as Partial<PromotionRecord>;
+            if (pData.oldPriceUzs === 73000 && pData.promoPriceUzs === 65000) {
+              await updateDoc(promoRef, {
+                oldPriceUzs: 75000,
+                promoPriceUzs: 67000,
+                updatedAt: serverTimestamp(),
+              });
+            }
           }
+        } catch {
+          // Ignore if non-admin
         }
-      } catch {
-        // Ignore if non-admin
+      })();
+
+      ensureUserLocksRef.current.set(uid, task);
+      try {
+        await task;
+      } finally {
+        if (ensureUserLocksRef.current.get(uid) === task) {
+          ensureUserLocksRef.current.delete(uid);
+        }
       }
     },
     [language, theme]
@@ -442,7 +515,11 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       setAuthReady(true);
       if (firebaseUser) {
         const providerId = firebaseUser.providerData[0]?.providerId === 'google.com' ? 'google' : 'email';
-        await ensureUserDocuments(firebaseUser, providerId);
+        try {
+          await ensureUserDocuments(firebaseUser, providerId);
+        } catch (err) {
+          console.error('User document sync failed:', err);
+        }
       } else {
         setUserRecord(null);
         setProfile(null);
@@ -677,9 +754,10 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     async (username: string, email: string, password: string, rememberMe: boolean) => {
       await configureAuthPersistence(rememberMe);
       const cred = await createUserWithEmailAndPassword(auth, email.trim(), password);
-      await updateProfile(cred.user, { displayName: username.trim() });
-      await sendEmailVerification(cred.user);
-      await ensureUserDocuments(cred.user, 'email', username.trim());
+      const safeName = username.trim() || 'Player';
+      await updateProfile(cred.user, { displayName: safeName }).catch(() => {});
+      await sendEmailVerification(cred.user).catch(() => {});
+      await ensureUserDocuments(cred.user, 'email', safeName);
       setAuthModalOpen(false);
     },
     [ensureUserDocuments]
@@ -750,6 +828,8 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         pushToast,
         wsSocket,
         wsEventTick,
+        inTelegramMiniApp,
+        telegramBotUsername,
       }}
     >
       {children}

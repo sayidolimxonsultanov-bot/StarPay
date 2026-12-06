@@ -19,6 +19,9 @@ import {
   Trash2,
   LogOut,
   MailWarning,
+  Bot,
+  Copy,
+  RefreshCw,
 } from 'lucide-react';
 import {
   collection,
@@ -146,6 +149,28 @@ export function AdminPage() {
     supportTelegram: siteSettings.supportTelegram || '@robuxuz_support',
   });
 
+  const [tgStatus, setTgStatus] = useState<{
+    configured: boolean;
+    botRunning: boolean;
+    botUsername: string;
+    botName: string;
+    maskedToken: string;
+    adminChatId: string;
+    adminUsername: string;
+    miniAppUrl: string;
+    miniAppHttpsValid: boolean;
+    deliveryMode?: 'auto' | 'webhook' | 'polling';
+    activeMode?: 'webhook' | 'polling' | 'stopped';
+    webhookUrl?: string;
+    lastError: string;
+  } | null>(null);
+  const [tgTokenInput, setTgTokenInput] = useState('');
+  const [tgAdminChatInput, setTgAdminChatInput] = useState('');
+  const [tgMiniAppUrlInput, setTgMiniAppUrlInput] = useState('');
+  const [tgDeliveryMode, setTgDeliveryMode] = useState<'auto' | 'webhook' | 'polling'>('auto');
+  const [tgLinkCode, setTgLinkCode] = useState('');
+  const [tgBusy, setTgBusy] = useState(false);
+
   useEffect(() => {
     setPriceForm({
       minRobuxLimit: siteSettings.minRobuxLimit,
@@ -216,16 +241,54 @@ export function AdminPage() {
     };
   }, [user, isAdmin, getIdToken, adminSession]);
 
-  // Load payment config once 2FA session is unlocked
+  const fetchTelegramStatus = async () => {
+    if (!adminSession || !user) return;
+    const token = await getIdToken();
+    if (!token) return;
+    const resp = await fetch('/api/admin/telegram', {
+      headers: {
+        Authorization: `Bearer ${token}`,
+        'X-Admin-Session': adminSession,
+      },
+    });
+    if (resp.ok) {
+      const data = await resp.json();
+      setTgStatus(data);
+      setTgAdminChatInput(data.adminChatId || '');
+      setTgMiniAppUrlInput(data.miniAppUrl || '');
+      if (data.deliveryMode === 'auto' || data.deliveryMode === 'webhook' || data.deliveryMode === 'polling') {
+        setTgDeliveryMode(data.deliveryMode);
+      }
+    }
+  };
+
+  // Load payment & Telegram bot config once admin session is unlocked
   useEffect(() => {
     if (!adminSession || !user) return;
     getIdToken().then(async (token) => {
       if (!token) return;
-      const resp = await fetch('/api/config/payment', {
-        headers: { Authorization: `Bearer ${token}` },
-      });
-      if (resp.ok) {
-        setPayForm((await resp.json()) as PaymentConfig);
+      const [payResp, tgResp] = await Promise.all([
+        fetch('/api/config/payment', {
+          headers: { Authorization: `Bearer ${token}` },
+        }),
+        fetch('/api/admin/telegram', {
+          headers: {
+            Authorization: `Bearer ${token}`,
+            'X-Admin-Session': adminSession,
+          },
+        }),
+      ]);
+      if (payResp.ok) {
+        setPayForm((await payResp.json()) as PaymentConfig);
+      }
+      if (tgResp.ok) {
+        const data = await tgResp.json();
+        setTgStatus(data);
+        setTgAdminChatInput(data.adminChatId || '');
+        setTgMiniAppUrlInput(data.miniAppUrl || '');
+        if (data.deliveryMode === 'auto' || data.deliveryMode === 'webhook' || data.deliveryMode === 'polling') {
+          setTgDeliveryMode(data.deliveryMode);
+        }
       }
     });
   }, [adminSession, user, getIdToken]);
@@ -987,6 +1050,85 @@ export function AdminPage() {
     }
   };
 
+  const handleSaveTelegramConfig = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setTgBusy(true);
+    try {
+      const token = await getIdToken();
+      const resp = await fetch('/api/admin/telegram/config', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+          'X-Admin-Session': adminSession,
+        },
+        body: JSON.stringify({
+          botToken: tgTokenInput.trim() || undefined,
+          adminChatId: tgAdminChatInput.trim(),
+          miniAppUrl: tgMiniAppUrlInput.trim(),
+          deliveryMode: tgDeliveryMode,
+        }),
+      });
+      const data = await resp.json();
+      if (!resp.ok) throw new Error(data.error || 'Не удалось сохранить настройки Telegram');
+      setTgStatus(data);
+      setTgTokenInput('');
+      setTgAdminChatInput(data.adminChatId || '');
+      setTgMiniAppUrlInput(data.miniAppUrl || '');
+      if (data.deliveryMode === 'auto' || data.deliveryMode === 'webhook' || data.deliveryMode === 'polling') {
+        setTgDeliveryMode(data.deliveryMode);
+      }
+      pushToast('Настройки Telegram-бота сохранены', data.botUsername ? `@${data.botUsername}` : undefined, 'success');
+    } catch (err: any) {
+      pushToast('Ошибка настроек Telegram', err?.message, 'error');
+    } finally {
+      setTgBusy(false);
+    }
+  };
+
+  const handleGenerateTgLinkCode = async () => {
+    setTgBusy(true);
+    try {
+      const token = await getIdToken();
+      const resp = await fetch('/api/admin/telegram/link-code', {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${token}`,
+          'X-Admin-Session': adminSession,
+        },
+      });
+      const data = await resp.json();
+      if (!resp.ok) throw new Error(data.error || 'Ошибка генерации кода');
+      setTgLinkCode(data.code);
+      pushToast('Код привязки создан', `Отправьте боту /adminlink ${data.code}`, 'info');
+    } catch (err: any) {
+      pushToast('Ошибка', err?.message, 'error');
+    } finally {
+      setTgBusy(false);
+    }
+  };
+
+  const handleTestTgNotification = async () => {
+    setTgBusy(true);
+    try {
+      const token = await getIdToken();
+      const resp = await fetch('/api/admin/telegram/test', {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${token}`,
+          'X-Admin-Session': adminSession,
+        },
+      });
+      const data = await resp.json();
+      if (!resp.ok) throw new Error(data.error || 'Не удалось отправить тест');
+      pushToast('Тест отправлен в Telegram!', undefined, 'success');
+    } catch (err: any) {
+      pushToast('Ошибка отправки в Telegram', err?.message, 'error');
+    } finally {
+      setTgBusy(false);
+    }
+  };
+
   const newOrders = orders.filter((o) => o.status === 'pending_payment' || o.status === 'receipt_sent');
   const reviewOrders = orders.filter((o) =>
     ['under_review', 'payment_confirmed', 'processing'].includes(o.status)
@@ -1728,21 +1870,245 @@ export function AdminPage() {
           )}
 
           {section === 'settings' && (
-            <div className="rounded-2xl border border-slate-200 dark:border-white/10 bg-white dark:bg-[#10101C] p-6 space-y-5">
-              <div className="flex flex-wrap items-center justify-between gap-4">
-                <div>
-                  <h2 className="font-display text-lg font-bold">Резервное копирование базы данных</h2>
-                  <p className="text-xs text-slate-500">
-                    Экспортирует заказы, настройки, промокоды и метаданные сервера в JSON-файл.
-                  </p>
+            <div className="space-y-6">
+              {/* Telegram Bot & Mini App Management */}
+              <div className="rounded-2xl border border-slate-200 dark:border-white/10 bg-white dark:bg-[#10101C] p-6 space-y-5">
+                <div className="flex flex-wrap items-start justify-between gap-4">
+                  <div className="flex items-start gap-3">
+                    <div className="w-10 h-10 rounded-xl bg-teal-500/15 text-teal-500 flex items-center justify-center shrink-0">
+                      <Bot className="w-5 h-5" />
+                    </div>
+                    <div>
+                      <h2 className="font-display text-lg font-bold text-slate-900 dark:text-white">
+                        Telegram-бот и Mini App
+                      </h2>
+                      <p className="text-xs text-slate-500">
+                        Уведомления о заказах, чеках и заявках на вывод промокодов + кнопка запуска магазина в боте.
+                      </p>
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={fetchTelegramStatus}
+                    className="px-3 py-1.5 rounded-xl border border-slate-300 dark:border-white/15 text-xs font-semibold flex items-center gap-1.5 cursor-pointer hover:bg-slate-100 dark:hover:bg-white/5"
+                  >
+                    <RefreshCw className="w-3.5 h-3.5" />
+                    <span>Обновить статус</span>
+                  </button>
                 </div>
-                <button
-                  onClick={handleDownloadBackup}
-                  className="px-5 py-2.5 rounded-xl bg-amber-400 text-slate-950 font-bold text-xs flex items-center gap-2 cursor-pointer"
-                >
-                  <Download className="w-4 h-4" />
-                  <span>Скачать Backup JSON</span>
-                </button>
+
+                {tgStatus && (
+                  <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3 text-xs">
+                    <div className="rounded-xl border border-slate-200 dark:border-white/10 p-3 space-y-1">
+                      <div className="text-slate-500">Статус бота</div>
+                      <div className={`font-bold ${tgStatus.botRunning ? 'text-emerald-500' : 'text-amber-500'}`}>
+                        {tgStatus.botRunning
+                          ? `Активен (@${tgStatus.botUsername})`
+                          : tgStatus.configured
+                          ? 'Остановлен / Ошибка'
+                          : 'Не настроен'}
+                      </div>
+                      {tgStatus.maskedToken && (
+                        <div className="font-mono-num text-[11px] text-slate-400">Токен: {tgStatus.maskedToken}</div>
+                      )}
+                    </div>
+
+                    <div className="rounded-xl border border-slate-200 dark:border-white/10 p-3 space-y-1">
+                      <div className="text-slate-500">Режим 24/7</div>
+                      <div
+                        className={`font-bold ${
+                          tgStatus.activeMode === 'webhook'
+                            ? 'text-emerald-500'
+                            : tgStatus.activeMode === 'polling'
+                            ? 'text-sky-500'
+                            : 'text-amber-500'
+                        }`}
+                      >
+                        {tgStatus.activeMode === 'webhook'
+                          ? 'Webhook 24/7'
+                          : tgStatus.activeMode === 'polling'
+                          ? 'Long Polling (предпросмотр)'
+                          : 'Остановлен'}
+                      </div>
+                      <div className="text-[11px] text-slate-400 truncate">
+                        {tgStatus.webhookUrl || 'После публикации включится Webhook'}
+                      </div>
+                    </div>
+
+                    <div className="rounded-xl border border-slate-200 dark:border-white/10 p-3 space-y-1">
+                      <div className="text-slate-500">Чат администратора</div>
+                      <div className="font-bold text-slate-900 dark:text-white font-mono-num">
+                        {tgStatus.adminChatId ? `${tgStatus.adminChatId}` : 'Не привязан'}
+                      </div>
+                      {tgStatus.adminUsername && (
+                        <div className="text-[11px] text-teal-500">{tgStatus.adminUsername}</div>
+                      )}
+                    </div>
+
+                    <div className="rounded-xl border border-slate-200 dark:border-white/10 p-3 space-y-1">
+                      <div className="text-slate-500">Кнопка Mini App</div>
+                      <div className={`font-bold ${tgStatus.miniAppHttpsValid ? 'text-emerald-500' : 'text-amber-500'}`}>
+                        {tgStatus.miniAppHttpsValid ? 'HTTPS настроен' : 'Нужен HTTPS URL'}
+                      </div>
+                      <div className="text-[11px] text-slate-400 truncate">
+                        {tgStatus.miniAppUrl || 'Не указан'}
+                      </div>
+                    </div>
+                  </div>
+                )}
+
+                <div className="rounded-xl border border-amber-500/25 bg-amber-500/10 p-3 text-xs text-amber-700 dark:text-amber-200">
+                  Для работы бота 24/7 после публикации через кнопку <b>Share</b> добавьте переменные{' '}
+                  <code className="font-mono-num font-bold">TELEGRAM_BOT_TOKEN</code> и{' '}
+                  <code className="font-mono-num font-bold">TELEGRAM_WEBHOOK_SECRET</code> в настройки Secrets —
+                  сервер автоматически активирует Webhook.
+                </div>
+
+                {tgStatus?.lastError && (
+                  <div className="p-3 rounded-xl bg-rose-500/10 border border-rose-500/25 text-xs text-rose-500">
+                    {tgStatus.lastError}
+                  </div>
+                )}
+
+                {/* One-click Admin Chat Linking */}
+                <div className="rounded-xl border border-teal-500/25 bg-teal-500/5 p-4 space-y-3">
+                  <div className="flex flex-wrap items-center justify-between gap-3">
+                    <div>
+                      <div className="text-sm font-bold text-slate-900 dark:text-white">
+                        Быстрая привязка вашего Telegram для уведомлений
+                      </div>
+                      <div className="text-xs text-slate-500">
+                        Сгенерируйте код и отправьте команду боту в личном чате Telegram.
+                      </div>
+                    </div>
+                    <div className="flex flex-wrap gap-2">
+                      <button
+                        type="button"
+                        disabled={tgBusy}
+                        onClick={handleGenerateTgLinkCode}
+                        className="px-4 py-2 rounded-xl bg-teal-600 hover:bg-teal-500 text-white text-xs font-semibold cursor-pointer"
+                      >
+                        Получить код привязки
+                      </button>
+                      {tgStatus?.adminChatId && (
+                        <button
+                          type="button"
+                          disabled={tgBusy}
+                          onClick={handleTestTgNotification}
+                          className="px-4 py-2 rounded-xl border border-teal-500/40 text-teal-600 dark:text-teal-300 text-xs font-semibold cursor-pointer hover:bg-teal-500/10"
+                        >
+                          Тест-уведомление
+                        </button>
+                      )}
+                    </div>
+                  </div>
+
+                  {tgLinkCode && (
+                    <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl bg-white dark:bg-[#080810] border border-slate-200 dark:border-white/10 px-4 py-2.5">
+                      <code className="font-mono-num text-sm font-bold text-teal-500">
+                        /adminlink {tgLinkCode}
+                      </code>
+                      <div className="flex items-center gap-2">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            navigator.clipboard?.writeText(`/adminlink ${tgLinkCode}`);
+                            pushToast('Команда скопирована', undefined, 'success');
+                          }}
+                          className="px-3 py-1.5 rounded-lg bg-slate-100 dark:bg-white/10 text-xs font-semibold flex items-center gap-1 cursor-pointer"
+                        >
+                          <Copy className="w-3.5 h-3.5" />
+                          <span>Копировать</span>
+                        </button>
+                        {tgStatus?.botUsername && (
+                          <a
+                            href={`https://t.me/${tgStatus.botUsername}`}
+                            target="_blank"
+                            rel="noreferrer"
+                            className="px-3 py-1.5 rounded-lg bg-sky-500 text-slate-950 text-xs font-bold"
+                          >
+                            Открыть бота
+                          </a>
+                        )}
+                      </div>
+                    </div>
+                  )}
+                </div>
+
+                <form onSubmit={handleSaveTelegramConfig} className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                  <div>
+                    <label className="text-xs text-slate-500">
+                      Публичный HTTPS-адрес Mini App (например, Shared App URL)
+                    </label>
+                    <input
+                      type="url"
+                      value={tgMiniAppUrlInput}
+                      onChange={(e) => setTgMiniAppUrlInput(e.target.value)}
+                      placeholder="https://..."
+                      className="w-full mt-1 px-3 py-2 rounded-xl border border-slate-300 dark:border-white/15 bg-slate-50 dark:bg-[#080810] text-sm font-mono-num"
+                    />
+                  </div>
+                  <div>
+                    <label className="text-xs text-slate-500">Режим получения сообщений</label>
+                    <select
+                      value={tgDeliveryMode}
+                      onChange={(e) => setTgDeliveryMode(e.target.value as 'auto' | 'webhook' | 'polling')}
+                      className="w-full mt-1 px-3 py-2 rounded-xl border border-slate-300 dark:border-white/15 bg-slate-50 dark:bg-[#080810] text-sm"
+                    >
+                      <option value="auto">Авто (Webhook 24/7 после публикации, иначе Polling)</option>
+                      <option value="webhook">Только Webhook 24/7 (Cloud Run)</option>
+                      <option value="polling">Только Long Polling</option>
+                    </select>
+                  </div>
+                  <div>
+                    <label className="text-xs text-slate-500">Admin Chat ID (необязательно вручную)</label>
+                    <input
+                      type="text"
+                      value={tgAdminChatInput}
+                      onChange={(e) => setTgAdminChatInput(e.target.value)}
+                      placeholder="Например, 123456789"
+                      className="w-full mt-1 px-3 py-2 rounded-xl border border-slate-300 dark:border-white/15 bg-slate-50 dark:bg-[#080810] text-sm font-mono-num"
+                    />
+                  </div>
+                  <div>
+                    <label className="text-xs text-slate-500">Новый токен бота (оставьте пустым, чтобы не менять)</label>
+                    <input
+                      type="password"
+                      value={tgTokenInput}
+                      onChange={(e) => setTgTokenInput(e.target.value)}
+                      placeholder="123456:ABC..."
+                      className="w-full mt-1 px-3 py-2 rounded-xl border border-slate-300 dark:border-white/15 bg-slate-50 dark:bg-[#080810] text-sm font-mono-num"
+                    />
+                  </div>
+                  <div className="sm:col-span-2">
+                    <button
+                      type="submit"
+                      disabled={tgBusy}
+                      className="px-6 py-2.5 rounded-xl bg-violet-600 hover:bg-violet-500 text-white font-semibold text-sm cursor-pointer disabled:opacity-50"
+                    >
+                      Сохранить и перезапустить бота
+                    </button>
+                  </div>
+                </form>
+              </div>
+
+              {/* Database Backup */}
+              <div className="rounded-2xl border border-slate-200 dark:border-white/10 bg-white dark:bg-[#10101C] p-6 space-y-5">
+                <div className="flex flex-wrap items-center justify-between gap-4">
+                  <div>
+                    <h2 className="font-display text-lg font-bold">Резервное копирование базы данных</h2>
+                    <p className="text-xs text-slate-500">
+                      Экспортирует заказы, настройки, промокоды и метаданные сервера в JSON-файл.
+                    </p>
+                  </div>
+                  <button
+                    onClick={handleDownloadBackup}
+                    className="px-5 py-2.5 rounded-xl bg-amber-400 text-slate-950 font-bold text-xs flex items-center gap-2 cursor-pointer"
+                  >
+                    <Download className="w-4 h-4" />
+                    <span>Скачать Backup JSON</span>
+                  </button>
+                </div>
               </div>
             </div>
           )}

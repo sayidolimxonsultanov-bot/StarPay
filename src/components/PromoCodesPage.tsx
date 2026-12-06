@@ -37,6 +37,7 @@ import {
   formatUzs,
   getReferralDiscountPercentForMinRobux,
 } from '../lib/pricing';
+import { sendTelegramNotify } from '../lib/telegram';
 import type {
   PaymentConfig,
   PaymentMethod,
@@ -247,6 +248,13 @@ export function PromoCodesPage() {
         updatedAt: serverTimestamp(),
       });
 
+      void sendTelegramNotify(getIdToken, {
+        event: 'promo_created',
+        promoCode: clean,
+        discountPercent: discountPct,
+        minOrderRobux: safeMinRobux,
+      });
+
       setNewCode('');
       setActivePaymentCode(clean);
       setReceiptFile(null);
@@ -297,6 +305,13 @@ export function PromoCodesPage() {
           })
         );
       }
+      void sendTelegramNotify(getIdToken, {
+        event: 'order_receipt',
+        orderNumber: `PROMO-${activePaymentCode}`,
+        fileName: uploadData.fileName,
+        amountLabel: `${formatUzs(PROMO_CREATION_FEE_UZS)} сум (промокод)`,
+        paymentMethod,
+      });
 
       pushToast(
         'Чек отправлен на проверку!',
@@ -403,6 +418,13 @@ export function PromoCodesPage() {
         isRead: false,
         linkTab: 'promocodes',
         createdAt: serverTimestamp(),
+      });
+
+      void sendTelegramNotify(getIdToken, {
+        event: 'promo_withdrawal',
+        promoCode: promo.code,
+        robloxUsername: withdrawRobloxUser.username,
+        amountRobux: balance,
       });
 
       pushToast(
