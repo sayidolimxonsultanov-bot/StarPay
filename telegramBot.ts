@@ -161,7 +161,6 @@ export function createTelegramBotService(options: {
   let pollingActive = false;
   let pollingAbort: AbortController | null = null;
   let updateOffset = 0;
-  let renderWebhookRecheckScheduled = false;
 
   let pendingLinkCode: { code: string; expiresAt: number } | null = null;
   const pendingBrowserLogins = new Map<
@@ -212,7 +211,8 @@ export function createTelegramBotService(options: {
     const saved = readSavedConfig();
     const envToken = process.env.TELEGRAM_BOT_TOKEN?.trim() || '';
     const envAdminChatId = process.env.TELEGRAM_ADMIN_CHAT_ID?.trim() || '';
-    const envAppUrl = (process.env.APP_URL || process.env.RENDER_EXTERNAL_URL || '').trim();
+    const renderUrl = (process.env.RENDER_EXTERNAL_URL || '').trim();
+    const envAppUrl = (renderUrl || process.env.APP_URL || '').trim();
     const envMode = process.env.TELEGRAM_DELIVERY_MODE?.trim();
 
     const botToken = envToken || String(saved.botToken || '').trim();
@@ -222,7 +222,11 @@ export function createTelegramBotService(options: {
         : saved.deliveryMode;
     const deliveryMode: TelegramDeliveryMode =
       rawMode === 'webhook' || rawMode === 'polling' ? rawMode : 'auto';
-    const rawUrl = (saved.miniAppUrl || envAppUrl || '').trim();
+    const savedUrl = String(saved.miniAppUrl || '').trim();
+    const rawUrl =
+      renderUrl && (!savedUrl || savedUrl.includes('ais-dev-'))
+        ? renderUrl
+        : savedUrl || envAppUrl;
 
     return {
       botToken,
@@ -707,6 +711,31 @@ export function createTelegramBotService(options: {
       const me = await callApi<TelegramUser>(cfg.botToken, 'getMe');
       botInfo = me;
 
+      const isRenderHost = Boolean(process.env.RENDER_EXTERNAL_URL?.trim());
+      const isAiStudioDevPreview =
+        !isRenderHost &&
+        (!cfg.miniAppUrl || cfg.miniAppUrl.includes('ais-dev-') || !isValidHttpsMiniAppUrl(cfg.miniAppUrl));
+
+      // If running inside AI Studio preview/local dev, NEVER delete an active production webhook (e.g. Render)
+      if (isAiStudioDevPreview && cfg.deliveryMode === 'auto') {
+        try {
+          const whInfo = await callApi<{ url?: string }>(cfg.botToken, 'getWebhookInfo');
+          const existingWh = String(whInfo?.url || '').trim();
+          if (existingWh && !existingWh.includes('ais-dev-')) {
+            activeMode = 'webhook';
+            activeWebhookUrl = existingWh;
+            botRunning = true;
+            lastError = '';
+            console.log(
+              `Telegram bot @${me.username || me.id} preserving production webhook (${existingWh}) — preview polling skipped.`
+            );
+            return getStatus();
+          }
+        } catch {
+          // Continue to standard startup if getWebhookInfo fails
+        }
+      }
+
       await callApi(cfg.botToken, 'setMyCommands', {
         commands: [
           { command: 'start', description: 'Главное меню и кнопка StarPay' },
@@ -718,7 +747,7 @@ export function createTelegramBotService(options: {
         ],
       });
 
-      if (isValidHttpsMiniAppUrl(cfg.miniAppUrl)) {
+      if (isValidHttpsMiniAppUrl(cfg.miniAppUrl) && !cfg.miniAppUrl.includes('ais-dev-')) {
         await callApi(cfg.botToken, 'setChatMenuButton', {
           menu_button: {
             type: 'web_app',
@@ -735,7 +764,11 @@ export function createTelegramBotService(options: {
         }
         useWebhook = true;
       } else if (cfg.deliveryMode === 'auto') {
-        useWebhook = await probePublicAppReachable(cfg.miniAppUrl);
+        if (isRenderHost && isValidHttpsMiniAppUrl(cfg.miniAppUrl)) {
+          useWebhook = true;
+        } else {
+          useWebhook = await probePublicAppReachable(cfg.miniAppUrl);
+        }
       }
 
       if (useWebhook) {
@@ -750,7 +783,7 @@ export function createTelegramBotService(options: {
         activeWebhookUrl = webhookUrl;
         botRunning = true;
         lastError = '';
-        console.log(`Telegram bot @${me.username || me.id} active in 24/7 Webhook mode.`);
+        console.log(`Telegram bot @${me.username || me.id} active in 24/7 Webhook mode (${webhookUrl}).`);
       } else {
         await callApi(cfg.botToken, 'deleteWebhook', { drop_pending_updates: false });
         pollingActive = true;
@@ -761,18 +794,6 @@ export function createTelegramBotService(options: {
         pollingAbort = new AbortController();
         void runPollingLoop(cfg.botToken, pollingAbort);
         console.log(`Telegram bot @${me.username || me.id} started (long polling).`);
-
-        if (
-          !renderWebhookRecheckScheduled &&
-          cfg.deliveryMode === 'auto' &&
-          process.env.RENDER_EXTERNAL_URL &&
-          isValidHttpsMiniAppUrl(cfg.miniAppUrl)
-        ) {
-          renderWebhookRecheckScheduled = true;
-          setTimeout(() => {
-            void startOrRefresh();
-          }, 20_000);
-        }
       }
     } catch (err) {
       botRunning = false;
