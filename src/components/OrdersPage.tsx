@@ -7,8 +7,7 @@ import {
   Clock,
   Star,
 } from 'lucide-react';
-import { collection, doc, setDoc, updateDoc, serverTimestamp } from 'firebase/firestore';
-import { db } from '../lib/firebase';
+import { apiFetch, apiJson } from '../lib/api';
 import { useApp } from '../context/AppContext';
 import { formatUzs } from '../lib/pricing';
 import { sendTelegramNotify } from '../lib/telegram';
@@ -16,8 +15,19 @@ import { ORDER_STATUS_LABELS, STATUS_ORDER } from '../i18n/translations';
 import { SecureFilePreview } from './SecureFilePreview';
 
 export function OrdersPage() {
-  const { user, profile, orders, language, formatPrice, t, setAuthModalOpen, openCheckout, getIdToken, pushToast, wsSocket } =
-    useApp();
+  const {
+    user,
+    orders,
+    language,
+    formatPrice,
+    t,
+    setAuthModalOpen,
+    openCheckout,
+    getIdToken,
+    refreshUserData,
+    refreshPublicData,
+    pushToast,
+  } = useApp();
 
   const [uploadingId, setUploadingId] = useState<string | null>(null);
   const [reviewOrderId, setReviewOrderId] = useState<string | null>(null);
@@ -31,47 +41,27 @@ export function OrdersPage() {
     if (!file || !user) return;
     setUploadingId(orderId);
     try {
-      const token = await getIdToken();
-      if (!token) throw new Error('Требуется вход');
       const formData = new FormData();
       formData.append('file', file);
-      const resp = await fetch('/api/uploads', {
+      const resp = await apiFetch('/api/uploads', {
         method: 'POST',
-        headers: { Authorization: `Bearer ${token}` },
         body: formData,
       });
       const uploaded = await resp.json();
       if (!resp.ok) throw new Error(uploaded.error || 'Ошибка загрузки');
 
-      await setDoc(doc(db, 'receipts', uploaded.fileId), {
-        receiptId: uploaded.fileId,
-        orderId,
-        orderNumber,
-        userId: user.uid,
-        fileName: uploaded.fileName,
-        mimeType: uploaded.mimeType,
-        fileSize: uploaded.fileSize,
-        status: 'submitted',
-        createdAt: serverTimestamp(),
+      await apiJson(`/api/orders/${encodeURIComponent(orderId)}/receipt`, {
+        method: 'POST',
+        body: JSON.stringify({ fileId: uploaded.fileId }),
       });
 
-      await updateDoc(doc(db, 'orders', orderId), {
-        status: 'receipt_sent',
-        receiptId: uploaded.fileId,
-        receiptFileName: uploaded.fileName,
-        receiptMimeType: uploaded.mimeType,
-        updatedAt: serverTimestamp(),
-      });
-
-      if (wsSocket && wsSocket.readyState === WebSocket.OPEN) {
-        wsSocket.send(JSON.stringify({ type: 'order:receipt', orderNumber }));
-      }
       void sendTelegramNotify(getIdToken, {
         event: 'order_receipt',
         orderNumber,
         fileName: uploaded.fileName,
       });
       pushToast('Чек прикреплён', `Заказ ${orderNumber} отправлен на проверку`, 'success');
+      await refreshUserData();
     } catch (err: any) {
       pushToast('Ошибка загрузки чека', err?.message, 'error');
     } finally {
@@ -83,19 +73,18 @@ export function OrdersPage() {
     if (!user || !reviewText.trim()) return;
     setSubmittingReview(true);
     try {
-      await setDoc(doc(collection(db, 'reviews')), {
-        userId: user.uid,
-        orderId,
-        authorUsername: profile?.username || user.displayName || 'Player',
-        authorAvatar: profile?.avatarUrl || '/src/assets/images/avatar_gamer_uz_1796357150432.jpg',
-        rating: reviewRating,
-        text: reviewText.trim(),
-        verifiedPurchase: true,
-        createdAt: serverTimestamp(),
+      await apiJson('/api/reviews', {
+        method: 'POST',
+        body: JSON.stringify({
+          orderId,
+          rating: reviewRating,
+          text: reviewText.trim(),
+        }),
       });
       pushToast('Спасибо за отзыв!', 'Отзыв опубликован в разделе Отзывы', 'success');
       setReviewOrderId(null);
       setReviewText('');
+      await refreshPublicData();
     } catch (err: any) {
       pushToast('Ошибка отправки отзыва', err?.message, 'error');
     } finally {

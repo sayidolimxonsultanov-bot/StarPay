@@ -7,19 +7,7 @@ import {
   CheckCheck,
   MessageSquare,
 } from 'lucide-react';
-import {
-  collection,
-  doc,
-  setDoc,
-  updateDoc,
-  query,
-  where,
-  orderBy,
-  onSnapshot,
-  serverTimestamp,
-  limit,
-} from 'firebase/firestore';
-import { db, handleFirestoreError, OperationType } from '../lib/firebase';
+import { apiFetch, apiJson } from '../lib/api';
 import { useApp } from '../context/AppContext';
 import { SecureFilePreview } from './SecureFilePreview';
 import type { ChatMessageRecord } from '../types';
@@ -27,8 +15,7 @@ import type { ChatMessageRecord } from '../types';
 const EMOJIS = ['👍', '❤️', '🔥', '💎', '🎮', '✅', '🙏', '😊'];
 
 export function ChatPage() {
-  const { user, profile, adminOnlineWs, getIdToken, setAuthModalOpen, wsSocket, t, pushToast } =
-    useApp();
+  const { user, adminOnlineWs, setAuthModalOpen, wsEventTick, t, pushToast } = useApp();
 
   const [messages, setMessages] = useState<ChatMessageRecord[]>([]);
   const [text, setText] = useState('');
@@ -38,33 +25,22 @@ export function ChatPage() {
   const endRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
-    if (!user) return;
-    const q = query(
-      collection(db, 'messages'),
-      where('chatUserId', '==', user.uid),
-      orderBy('createdAt', 'asc'),
-      limit(200)
-    );
-
-    const unsub = onSnapshot(
-      q,
-      (snap) => {
-        const list = snap.docs.map((d) => ({
-          id: d.id,
-          ...(d.data() as Omit<ChatMessageRecord, 'id'>),
-        }));
-        setMessages(list);
-        // Mark incoming admin messages as read by user
-        list.forEach((m) => {
-          if (m.senderRole === 'admin' && !m.readByUser) {
-            updateDoc(doc(db, 'messages', m.id), { readByUser: true }).catch(() => {});
-          }
-        });
-      },
-      (err) => handleFirestoreError(err, OperationType.LIST, 'messages')
-    );
-    return () => unsub();
-  }, [user]);
+    if (!user) {
+      setMessages([]);
+      return;
+    }
+    let cancelled = false;
+    apiJson<{ messages: ChatMessageRecord[] }>('/api/messages')
+      .then((data) => {
+        if (!cancelled && Array.isArray(data.messages)) {
+          setMessages(data.messages);
+        }
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [user, wsEventTick]);
 
   useEffect(() => {
     endRef.current?.scrollIntoView({ behavior: 'smooth' });
@@ -81,48 +57,28 @@ export function ChatPage() {
     setSending(true);
     try {
       let attachmentId = '';
-      let attachmentName = '';
-      let attachmentMime = '';
 
       if (pendingFile) {
-        const token = await getIdToken();
-        if (!token) throw new Error('Требуется вход');
         const fd = new FormData();
         fd.append('file', pendingFile);
-        const resp = await fetch('/api/uploads', {
+        const resp = await apiFetch('/api/uploads', {
           method: 'POST',
-          headers: { Authorization: `Bearer ${token}` },
           body: fd,
         });
         const uploaded = await resp.json();
         if (!resp.ok) throw new Error(uploaded.error || 'Ошибка загрузки файла');
         attachmentId = uploaded.fileId;
-        attachmentName = uploaded.fileName;
-        attachmentMime = uploaded.mimeType;
       }
 
-      const payload: Record<string, unknown> = {
-        chatUserId: user.uid,
-        senderId: user.uid,
-        senderRole: 'user',
-        senderName: profile?.username || user.displayName || 'Player',
-        text: text.trim(),
-        readByAdmin: false,
-        readByUser: true,
-        createdAt: serverTimestamp(),
-      };
-      if (attachmentId) {
-        payload.attachmentId = attachmentId;
-        payload.attachmentName = attachmentName;
-        payload.attachmentMime = attachmentMime;
-      }
+      const { message } = await apiJson<{ message: ChatMessageRecord }>('/api/messages', {
+        method: 'POST',
+        body: JSON.stringify({
+          text: text.trim(),
+          ...(attachmentId ? { attachmentId } : {}),
+        }),
+      });
 
-      await setDoc(doc(collection(db, 'messages')), payload);
-
-      if (wsSocket && wsSocket.readyState === WebSocket.OPEN) {
-        wsSocket.send(JSON.stringify({ type: 'chat:message', chatUserId: user.uid }));
-      }
-
+      setMessages((prev) => [...prev, message]);
       setText('');
       setPendingFile(null);
       setEmojiOpen(false);

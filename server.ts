@@ -6,10 +6,16 @@ import multer from 'multer';
 import crypto from 'crypto';
 import fs from 'fs';
 import path from 'path';
-import { initializeApp, getApps, getApp } from 'firebase-admin/app';
-import { getAuth, type DecodedIdToken } from 'firebase-admin/auth';
 import { GoogleGenAI } from '@google/genai';
-import firebaseConfig from './firebase-applet-config.json' with { type: 'json' };
+import {
+  ADMIN_EMAILS,
+  createServerDb,
+  sanitizeUser,
+  toAuthUser,
+  type AuthUser,
+  type OrderStatus,
+  type PaymentMethod,
+} from './serverDb.ts';
 import { createTelegramBotService, type TelegramDeliveryMode, type TelegramNotifyEvent } from './telegramBot.ts';
 
 const PORT = Number(process.env.PORT || 3000);
@@ -26,11 +32,8 @@ for (const dir of [UPLOADS_DIR, UPLOADS_META_DIR, UPLOADS_FILES_DIR, PRIVATE_DAT
 const ADMIN_AUTH_FILE = path.resolve(PRIVATE_DATA_DIR, 'admin_auth.json');
 const PAYMENT_CONFIG_FILE = path.resolve(PRIVATE_DATA_DIR, 'payment_config.json');
 
-// Initialize Firebase Admin strictly for verifying ID tokens (no IAM required)
-const adminApp = getApps().length
-  ? getApp()
-  : initializeApp({ projectId: firebaseConfig.projectId });
-const adminAuth = getAuth(adminApp);
+// Initialize server-side persistent store & custom scrypt auth
+const serverDb = createServerDb(PRIVATE_DATA_DIR);
 
 // Gemini AI client (server-side only)
 const aiClient = process.env.GEMINI_API_KEY
@@ -45,13 +48,11 @@ const aiClient = process.env.GEMINI_API_KEY
   : null;
 
 const SESSION_SIGNING_KEY = process.env.ADMIN_SESSION_SECRET || crypto.randomBytes(32).toString('hex');
-
-const ADMIN_EMAILS = new Set([
-  'sayidolimxon.sultanov@gmail.com',
-]);
+const SESSION_COOKIE_NAME = 'starpay_session';
 
 interface AuthRequest extends Request {
-  user?: DecodedIdToken;
+  user?: AuthUser;
+  authToken?: string;
 }
 
 interface StoredFileMeta {
@@ -97,12 +98,105 @@ function checkRateLimit(key: string, maxRequests: number, windowMs: number): boo
   return true;
 }
 
-// --- Helpers ---
-function isAdminToken(user?: DecodedIdToken): boolean {
-  if (!user || !user.email || user.email_verified !== true) {
+// --- Session & Cookie Helpers ---
+function createUserSessionToken(uid: string, rememberMe: boolean): string {
+  const ttlMs = rememberMe ? 30 * 24 * 60 * 60 * 1000 : 24 * 60 * 60 * 1000;
+  const payload = Buffer.from(
+    JSON.stringify({
+      uid,
+      exp: Date.now() + ttlMs,
+      jti: crypto.randomBytes(8).toString('hex'),
+    })
+  ).toString('base64url');
+  const sig = crypto.createHmac('sha256', SESSION_SIGNING_KEY).update(payload).digest('base64url');
+  return `${payload}.${sig}`;
+}
+
+function verifyUserSessionToken(token: string): string | null {
+  if (!token) return null;
+  const parts = token.split('.');
+  if (parts.length !== 2) return null;
+  const [payload, sig] = parts;
+  const expectedSig = crypto
+    .createHmac('sha256', SESSION_SIGNING_KEY)
+    .update(payload)
+    .digest('base64url');
+  if (sig.length !== expectedSig.length) return null;
+  if (!crypto.timingSafeEqual(Buffer.from(sig), Buffer.from(expectedSig))) return null;
+  try {
+    const parsed = JSON.parse(Buffer.from(payload, 'base64url').toString('utf8')) as {
+      uid?: string;
+      exp?: number;
+    };
+    if (!parsed.uid || typeof parsed.exp !== 'number' || Date.now() >= parsed.exp) {
+      return null;
+    }
+    return parsed.uid;
+  } catch {
+    return null;
+  }
+}
+
+function parseCookies(cookieHeader?: string): Record<string, string> {
+  const out: Record<string, string> = {};
+  if (!cookieHeader) return out;
+  for (const part of cookieHeader.split(';')) {
+    const eq = part.indexOf('=');
+    if (eq <= 0) continue;
+    const key = part.slice(0, eq).trim();
+    const val = part.slice(eq + 1).trim();
+    try {
+      out[key] = decodeURIComponent(val);
+    } catch {
+      out[key] = val;
+    }
+  }
+  return out;
+}
+
+function isHttpsRequest(req: Request): boolean {
+  const forwardedProto = String(req.headers['x-forwarded-proto'] || '').split(',')[0].trim().toLowerCase();
+  return req.secure || forwardedProto === 'https';
+}
+
+function setSessionCookie(req: Request, res: Response, token: string, rememberMe: boolean) {
+  const parts = [`${SESSION_COOKIE_NAME}=${encodeURIComponent(token)}`, 'HttpOnly', 'Path=/'];
+  if (rememberMe) {
+    parts.push(`Max-Age=${30 * 24 * 60 * 60}`);
+  }
+  if (isHttpsRequest(req)) {
+    parts.push('Secure', 'SameSite=None', 'Partitioned');
+  } else {
+    parts.push('SameSite=Lax');
+  }
+  res.setHeader('Set-Cookie', parts.join('; '));
+}
+
+function clearSessionCookie(req: Request, res: Response) {
+  const parts = [`${SESSION_COOKIE_NAME}=`, 'HttpOnly', 'Path=/', 'Max-Age=0'];
+  if (isHttpsRequest(req)) {
+    parts.push('Secure', 'SameSite=None', 'Partitioned');
+  } else {
+    parts.push('SameSite=Lax');
+  }
+  res.setHeader('Set-Cookie', parts.join('; '));
+}
+
+function extractAuthToken(req: Request): string {
+  const authHeader = req.headers.authorization;
+  if (authHeader && authHeader.startsWith('Bearer ')) {
+    const bearer = authHeader.slice(7).trim();
+    if (bearer) return bearer;
+  }
+  const cookies = parseCookies(req.headers.cookie);
+  return cookies[SESSION_COOKIE_NAME] || '';
+}
+
+function isAdminUser(user?: AuthUser): boolean {
+  if (!user || !user.email || user.emailVerified !== true) {
     return false;
   }
-  return ADMIN_EMAILS.has(user.email.toLowerCase());
+  return ADMIN_EMAILS.has(user.email.toLowerCase()) && user.role === 'admin';
 }
 
 function isSafeId(value: string): boolean {
@@ -117,9 +211,21 @@ function resolveInside(baseDir: string, targetName: string): string {
   return resolved;
 }
 
+function readUploadMetaForUser(fileId: string, uid: string, allowAdmin = false): StoredFileMeta | null {
+  if (!isSafeId(fileId)) return null;
+  try {
+    const metaPath = resolveInside(UPLOADS_META_DIR, `${fileId}.json`);
+    if (!fs.existsSync(metaPath)) return null;
+    const meta = JSON.parse(fs.readFileSync(metaPath, 'utf8')) as StoredFileMeta;
+    if (meta.ownerUid !== uid && !allowAdmin) return null;
+    return meta;
+  } catch {
+    return null;
+  }
+}
+
 function detectMimeMagic(buffer: Buffer): string | null {
   if (buffer.length < 12) return null;
-  // PNG: 89 50 4E 47 0D 0A 1A 0A
   if (
     buffer[0] === 0x89 &&
     buffer[1] === 0x50 &&
@@ -128,81 +234,19 @@ function detectMimeMagic(buffer: Buffer): string | null {
   ) {
     return 'image/png';
   }
-  // JPEG: FF D8 FF
   if (buffer[0] === 0xff && buffer[1] === 0xd8 && buffer[2] === 0xff) {
     return 'image/jpeg';
   }
-  // WEBP: RIFF....WEBP
   if (
     buffer.subarray(0, 4).toString('ascii') === 'RIFF' &&
     buffer.subarray(8, 12).toString('ascii') === 'WEBP'
   ) {
     return 'image/webp';
   }
-  // PDF: %PDF-
   if (buffer.subarray(0, 5).toString('ascii') === '%PDF-') {
     return 'application/pdf';
   }
   return null;
-}
-
-// --- RFC 6238 TOTP (Base32 + HMAC-SHA1) ---
-const BASE32_ALPHABET = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ234567';
-
-function generateBase32Secret(bytes = 20): string {
-  const buf = crypto.randomBytes(bytes);
-  let bits = '';
-  for (const byte of buf) {
-    bits += byte.toString(2).padStart(8, '0');
-  }
-  let output = '';
-  for (let i = 0; i + 5 <= bits.length; i += 5) {
-    output += BASE32_ALPHABET[parseInt(bits.slice(i, i + 5), 2)];
-  }
-  return output;
-}
-
-function decodeBase32(secret: string): Buffer {
-  const cleaned = secret.toUpperCase().replace(/[^A-Z2-7]/g, '');
-  let bits = '';
-  for (const ch of cleaned) {
-    const val = BASE32_ALPHABET.indexOf(ch);
-    if (val >= 0) {
-      bits += val.toString(2).padStart(5, '0');
-    }
-  }
-  const bytes: number[] = [];
-  for (let i = 0; i + 8 <= bits.length; i += 8) {
-    bytes.push(parseInt(bits.slice(i, i + 8), 2));
-  }
-  return Buffer.from(bytes);
-}
-
-function computeTotp(secret: string, counter: number): string {
-  const key = decodeBase32(secret);
-  const msg = Buffer.alloc(8);
-  msg.writeBigUInt64BE(BigInt(counter));
-  const hmac = crypto.createHmac('sha1', key).update(msg).digest();
-  const offset = hmac[hmac.length - 1] & 0x0f;
-  const code =
-    ((hmac[offset] & 0x7f) << 24) |
-    ((hmac[offset + 1] & 0xff) << 16) |
-    ((hmac[offset + 2] & 0xff) << 8) |
-    (hmac[offset + 3] & 0xff);
-  return String(code % 1_000_000).padStart(6, '0');
-}
-
-function verifyTotp(secret: string, code: string): boolean {
-  const cleaned = code.trim();
-  if (!/^\d{6}$/.test(cleaned)) return false;
-  const step = Math.floor(Date.now() / 30_000);
-  for (let delta = -1; delta <= 1; delta += 1) {
-    const expected = computeTotp(secret, step + delta);
-    if (crypto.timingSafeEqual(Buffer.from(cleaned), Buffer.from(expected))) {
-      return true;
-    }
-  }
-  return false;
 }
 
 function hashPassword(password: string, salt: string): string {
@@ -214,7 +258,7 @@ function signAdminSessionToken(uid: string, email: string): string {
     JSON.stringify({
       uid,
       email,
-      exp: Date.now() + 4 * 60 * 60 * 1000, // 4 hours
+      exp: Date.now() + 4 * 60 * 60 * 1000,
     })
   ).toString('base64url');
   const sig = crypto.createHmac('sha256', SESSION_SIGNING_KEY).update(payload).digest('base64url');
@@ -273,25 +317,65 @@ const telegramBot = createTelegramBotService({
   getSupportTelegram: () => getPaymentConfig().supportTelegram,
 });
 
-// --- Express Auth Middlewares ---
-async function requireAuth(req: AuthRequest, res: Response, next: NextFunction) {
-  const authHeader = req.headers.authorization;
-  if (!authHeader || !authHeader.startsWith('Bearer ')) {
-    res.status(401).json({ error: 'Unauthorized: Missing token' });
+// --- Express Auth & CSRF Middlewares ---
+function verifyCsrf(req: Request, res: Response, next: NextFunction) {
+  const method = req.method.toUpperCase();
+  if (method === 'GET' || method === 'HEAD' || method === 'OPTIONS') {
+    next();
     return;
   }
-  const token = authHeader.slice(7).trim();
-  try {
-    const decoded = await adminAuth.verifyIdToken(token);
-    req.user = decoded;
+  if (req.path === '/api/telegram/webhook') {
     next();
-  } catch {
-    res.status(401).json({ error: 'Unauthorized: Invalid token' });
+    return;
   }
+  const authHeader = req.headers.authorization;
+  if (authHeader && authHeader.startsWith('Bearer ')) {
+    next();
+    return;
+  }
+  if (req.headers['x-requested-with'] === 'StarPay') {
+    next();
+    return;
+  }
+  const host = String(req.headers['x-forwarded-host'] || req.headers.host || '').split(':')[0].toLowerCase();
+  const originHeader = String(req.headers.origin || req.headers.referer || '');
+  if (originHeader && host) {
+    try {
+      const originHost = new URL(originHeader).hostname.toLowerCase();
+      if (originHost === host) {
+        next();
+        return;
+      }
+    } catch {
+      // Ignore malformed origin
+    }
+  }
+  res.status(403).json({ error: 'Forbidden: Invalid request origin' });
+}
+
+function requireAuth(req: AuthRequest, res: Response, next: NextFunction) {
+  const token = extractAuthToken(req);
+  if (!token) {
+    res.status(401).json({ error: 'Требуется авторизация.' });
+    return;
+  }
+  const uid = verifyUserSessionToken(token);
+  if (!uid) {
+    res.status(401).json({ error: 'Сессия истекла. Войдите снова.' });
+    return;
+  }
+  const stored = serverDb.getUserByUid(uid);
+  if (!stored) {
+    res.status(401).json({ error: 'Аккаунт не найден. Войдите снова.' });
+    return;
+  }
+  req.user = toAuthUser(stored);
+  req.authToken = token;
+  next();
 }
 
 function requireAdminUser(req: AuthRequest, res: Response, next: NextFunction) {
-  if (!isAdminToken(req.user)) {
+  if (!isAdminUser(req.user)) {
     res.status(403).json({ error: 'Forbidden: Admin access required' });
     return;
   }
@@ -299,7 +383,7 @@ function requireAdminUser(req: AuthRequest, res: Response, next: NextFunction) {
 }
 
 function requireAdmin2FA(req: AuthRequest, res: Response, next: NextFunction) {
-  if (!isAdminToken(req.user) || !req.user) {
+  if (!isAdminUser(req.user) || !req.user) {
     res.status(403).json({ error: 'Forbidden: Admin access required' });
     return;
   }
@@ -315,7 +399,7 @@ function requireAdmin2FA(req: AuthRequest, res: Response, next: NextFunction) {
 const upload = multer({
   storage: multer.memoryStorage(),
   limits: {
-    fileSize: 10 * 1024 * 1024, // 10MB max
+    fileSize: 10 * 1024 * 1024,
   },
 });
 
@@ -323,6 +407,7 @@ const upload = multer({
 const app = express();
 app.set('trust proxy', 1);
 app.use(express.json({ limit: '2mb' }));
+app.use('/api', verifyCsrf);
 
 // Health check
 app.get('/api/health', (_req, res) => {
@@ -340,9 +425,359 @@ app.get('/api/config/public', (_req, res) => {
   });
 });
 
+// Public bootstrap (store settings, +100 Robux promo, verified reviews)
+app.get('/api/bootstrap/public', (_req, res) => {
+  const cfg = getPaymentConfig();
+  res.json(serverDb.getPublicBootstrap(cfg.supportTelegram));
+});
+
+// --- Custom Server Authentication Routes ---
+app.post('/api/auth/register', (req, res) => {
+  const ip = req.ip || 'unknown';
+  if (!checkRateLimit(`auth-reg:${ip}`, 15, 15 * 60_000)) {
+    res.status(429).json({ error: 'Слишком много попыток регистрации. Попробуйте позже.' });
+    return;
+  }
+
+  const username = String(req.body?.username || '');
+  const email = String(req.body?.email || '');
+  const password = String(req.body?.password || '');
+  const rememberMe = req.body?.rememberMe !== false;
+  const language = req.body?.language;
+  const theme = req.body?.theme;
+
+  try {
+    const { user, profile } = serverDb.registerUser({
+      username,
+      email,
+      password,
+      rememberMe,
+      language,
+      theme,
+    });
+    const token = createUserSessionToken(user.uid, rememberMe);
+    setSessionCookie(req, res, token, rememberMe);
+    broadcastAll({ type: 'data:sync', scope: 'public' });
+    res.json({
+      token,
+      userRecord: sanitizeUser(user),
+      profile,
+    });
+  } catch (err: any) {
+    res.status(400).json({ error: err?.message || 'Ошибка регистрации.' });
+  }
+});
+
+app.post('/api/auth/login', (req, res) => {
+  const ip = req.ip || 'unknown';
+  if (!checkRateLimit(`auth-login:${ip}`, 25, 15 * 60_000)) {
+    res.status(429).json({ error: 'Слишком много попыток входа. Попробуйте через 15 минут.' });
+    return;
+  }
+
+  const email = String(req.body?.email || '');
+  const password = String(req.body?.password || '');
+  const rememberMe = req.body?.rememberMe !== false;
+
+  try {
+    const { user, profile } = serverDb.loginUser({ email, password, rememberMe });
+    const token = createUserSessionToken(user.uid, rememberMe);
+    setSessionCookie(req, res, token, rememberMe);
+    res.json({
+      token,
+      userRecord: sanitizeUser(user),
+      profile,
+    });
+  } catch (err: any) {
+    res.status(401).json({ error: err?.message || 'Неверный Email или пароль.' });
+  }
+});
+
+app.post('/api/auth/logout', (req, res) => {
+  clearSessionCookie(req, res);
+  res.json({ ok: true });
+});
+
+app.get('/api/auth/me', (req, res) => {
+  const token = extractAuthToken(req);
+  if (!token) {
+    res.json({ authenticated: false, userRecord: null, token: null });
+    return;
+  }
+  const uid = verifyUserSessionToken(token);
+  if (!uid) {
+    clearSessionCookie(req, res);
+    res.json({ authenticated: false, userRecord: null, token: null });
+    return;
+  }
+  const stored = serverDb.getUserByUid(uid);
+  if (!stored) {
+    clearSessionCookie(req, res);
+    res.json({ authenticated: false, userRecord: null, token: null });
+    return;
+  }
+  res.json({
+    authenticated: true,
+    userRecord: sanitizeUser(stored),
+    token,
+  });
+});
+
+// Authenticated user bootstrap & profile
+app.get('/api/bootstrap/user', requireAuth, (req: AuthRequest, res) => {
+  if (!req.user) return;
+  const data = serverDb.getUserBootstrap(req.user.uid, isAdminUser(req.user));
+  if (!data) {
+    res.status(404).json({ error: 'Профиль не найден' });
+    return;
+  }
+  res.json(data);
+});
+
+app.patch('/api/profile', requireAuth, (req: AuthRequest, res) => {
+  if (!req.user) return;
+  try {
+    const profile = serverDb.updateProfile(req.user.uid, {
+      username: typeof req.body?.username === 'string' ? req.body.username : undefined,
+      language: req.body?.language,
+      theme: req.body?.theme,
+      marketingNotifications:
+        typeof req.body?.marketingNotifications === 'boolean'
+          ? req.body.marketingNotifications
+          : undefined,
+    });
+    res.json({ profile });
+  } catch (err: any) {
+    res.status(400).json({ error: err?.message || 'Ошибка обновления профиля' });
+  }
+});
+
 // Authenticated checkout payment requisites
 app.get('/api/config/payment', requireAuth, (_req, res) => {
   res.json(getPaymentConfig());
+});
+app.get('/api/payment-config', requireAuth, (_req, res) => {
+  res.json(getPaymentConfig());
+});
+
+// --- Orders & Receipts ---
+app.post('/api/orders', requireAuth, (req: AuthRequest, res) => {
+  if (!req.user) return;
+  if (!checkRateLimit(`order-create:${req.user.uid}`, 20, 10 * 60_000)) {
+    res.status(429).json({ error: 'Слишком много заказов за короткое время.' });
+    return;
+  }
+
+  try {
+    const result = serverDb.createOrder(req.user.uid, {
+      amount: Number(req.body?.amount || 0),
+      robloxUsername: String(req.body?.robloxUsername || ''),
+      robloxUserId: String(req.body?.robloxUserId || ''),
+      robloxDisplayName: req.body?.robloxDisplayName,
+      robloxAvatar: req.body?.robloxAvatar,
+      paymentMethod: req.body?.paymentMethod as PaymentMethod,
+      promoCode: req.body?.promoCode,
+    });
+
+    sendToAdmins({
+      type: 'order:new',
+      orderNumber: result.order.orderNumber,
+      userId: req.user.uid,
+    });
+    sendToUser(req.user.uid, { type: 'data:sync', scope: 'user' });
+    res.json(result);
+  } catch (err: any) {
+    res.status(400).json({ error: err?.message || 'Не удалось создать заказ.' });
+  }
+});
+
+app.post('/api/orders/:orderId/receipt', requireAuth, (req: AuthRequest, res) => {
+  if (!req.user) return;
+  const orderId = String(req.params.orderId || '');
+  const fileId = String(req.body?.fileId || '');
+  const meta = readUploadMetaForUser(fileId, req.user.uid, isAdminUser(req.user));
+  if (!meta) {
+    res.status(400).json({ error: 'Загруженный файл чека не найден.' });
+    return;
+  }
+
+  try {
+    const order = serverDb.attachOrderReceipt(req.user.uid, orderId, {
+      fileId: meta.fileId,
+      fileName: meta.fileName,
+      mimeType: meta.mimeType,
+      fileSize: meta.fileSize,
+    });
+    sendToAdmins({
+      type: 'order:receipt',
+      orderNumber: order.orderNumber,
+      userId: req.user.uid,
+    });
+    sendToUser(req.user.uid, { type: 'data:sync', scope: 'user' });
+    res.json({ order });
+  } catch (err: any) {
+    res.status(400).json({ error: err?.message || 'Не удалось прикрепить чек.' });
+  }
+});
+
+// --- Promo Codes & Referral Withdrawals ---
+app.post('/api/promocodes/check', requireAuth, (req: AuthRequest, res) => {
+  if (!req.user) return;
+  try {
+    const promo = serverDb.checkPromoCode(String(req.body?.code || ''), req.user.uid);
+    res.json({ promo });
+  } catch (err: any) {
+    res.status(404).json({ error: err?.message || 'Промокод не найден.' });
+  }
+});
+
+app.get('/api/promocodes/mine', requireAuth, (req: AuthRequest, res) => {
+  if (!req.user) return;
+  res.json(serverDb.getMyPromosAndWithdrawals(req.user.uid));
+});
+
+app.post('/api/promocodes/create', requireAuth, (req: AuthRequest, res) => {
+  if (!req.user) return;
+  try {
+    const promo = serverDb.createPaidPromoCode(req.user.uid, {
+      code: String(req.body?.code || ''),
+      minOrderRobux: Number(req.body?.minOrderRobux || 40),
+      paymentMethod: req.body?.paymentMethod as PaymentMethod,
+    });
+    sendToAdmins({ type: 'data:sync', scope: 'admin' });
+    sendToUser(req.user.uid, { type: 'data:sync', scope: 'promos' });
+    res.json({ promo });
+  } catch (err: any) {
+    res.status(400).json({ error: err?.message || 'Не удалось создать промокод.' });
+  }
+});
+
+app.post('/api/promocodes/:code/receipt', requireAuth, (req: AuthRequest, res) => {
+  if (!req.user) return;
+  const code = String(req.params.code || '');
+  const fileId = String(req.body?.fileId || '');
+  const meta = readUploadMetaForUser(fileId, req.user.uid, isAdminUser(req.user));
+  if (!meta) {
+    res.status(400).json({ error: 'Загруженный файл чека не найден.' });
+    return;
+  }
+  try {
+    const promo = serverDb.attachPromoReceipt(req.user.uid, code, {
+      fileId: meta.fileId,
+      fileName: meta.fileName,
+      mimeType: meta.mimeType,
+    });
+    sendToAdmins({
+      type: 'order:receipt',
+      orderNumber: `PROMO-${promo.code}`,
+      userId: req.user.uid,
+    });
+    sendToUser(req.user.uid, { type: 'data:sync', scope: 'promos' });
+    res.json({ promo });
+  } catch (err: any) {
+    res.status(400).json({ error: err?.message || 'Не удалось прикрепить чек.' });
+  }
+});
+
+app.post('/api/promocodes/:code/withdraw', requireAuth, (req: AuthRequest, res) => {
+  if (!req.user) return;
+  try {
+    const withdrawal = serverDb.requestPromoWithdrawal(req.user.uid, {
+      code: String(req.params.code || ''),
+      robloxUsername: String(req.body?.robloxUsername || ''),
+      robloxUserId: String(req.body?.robloxUserId || ''),
+    });
+    sendToAdmins({ type: 'data:sync', scope: 'admin' });
+    sendToUser(req.user.uid, { type: 'data:sync', scope: 'promos' });
+    res.json({ withdrawal });
+  } catch (err: any) {
+    res.status(400).json({ error: err?.message || 'Не удалось создать заявку на вывод.' });
+  }
+});
+
+// --- Secret Bonus, Chat, Notifications, Reviews ---
+app.post('/api/bonuses/secret', requireAuth, (req: AuthRequest, res) => {
+  if (!req.user) return;
+  try {
+    const result = serverDb.claimSecretBonus(req.user.uid);
+    sendToUser(req.user.uid, { type: 'data:sync', scope: 'user' });
+    res.json(result);
+  } catch (err: any) {
+    res.status(400).json({ error: err?.message || 'Не удалось получить бонус.' });
+  }
+});
+
+app.get('/api/messages', requireAuth, (req: AuthRequest, res) => {
+  if (!req.user) return;
+  const messages = serverDb.getUserMessages(req.user.uid);
+  res.json({ messages });
+});
+
+app.post('/api/messages', requireAuth, (req: AuthRequest, res) => {
+  if (!req.user) return;
+  if (!checkRateLimit(`chat:${req.user.uid}`, 40, 60_000)) {
+    res.status(429).json({ error: 'Слишком много сообщений. Подождите немного.' });
+    return;
+  }
+
+  let attachmentMeta: StoredFileMeta | null = null;
+  if (req.body?.attachmentId) {
+    attachmentMeta = readUploadMetaForUser(
+      String(req.body.attachmentId),
+      req.user.uid,
+      isAdminUser(req.user)
+    );
+    if (!attachmentMeta) {
+      res.status(400).json({ error: 'Вложение не найдено.' });
+      return;
+    }
+  }
+
+  try {
+    const message = serverDb.sendChatMessage({
+      senderUid: req.user.uid,
+      senderRole: 'user',
+      chatUserId: req.user.uid,
+      text: String(req.body?.text || ''),
+      attachmentId: attachmentMeta?.fileId,
+      attachmentName: attachmentMeta?.fileName,
+      attachmentMime: attachmentMeta?.mimeType,
+    });
+    sendToAdmins({ type: 'chat:message', chatUserId: req.user.uid });
+    sendToUser(req.user.uid, { type: 'chat:message', chatUserId: req.user.uid });
+    res.json({ message });
+  } catch (err: any) {
+    res.status(400).json({ error: err?.message || 'Не удалось отправить сообщение.' });
+  }
+});
+
+app.post('/api/notifications/read', requireAuth, (req: AuthRequest, res) => {
+  if (!req.user) return;
+  const idOrAll = String(req.body?.id || 'all');
+  serverDb.markNotificationsRead(req.user.uid, idOrAll);
+  sendToUser(req.user.uid, { type: 'data:sync', scope: 'user' });
+  res.json({ ok: true });
+});
+
+app.post('/api/reviews', requireAuth, (req: AuthRequest, res) => {
+  if (!req.user) return;
+  let imageId: string | undefined;
+  if (req.body?.imageId) {
+    const meta = readUploadMetaForUser(String(req.body.imageId), req.user.uid, isAdminUser(req.user));
+    if (meta) imageId = meta.fileId;
+  }
+  try {
+    const review = serverDb.createReview(req.user.uid, {
+      orderId: String(req.body?.orderId || ''),
+      rating: Number(req.body?.rating || 5),
+      text: String(req.body?.text || ''),
+      imageId,
+    });
+    broadcastAll({ type: 'data:sync', scope: 'public' });
+    res.json({ review });
+  } catch (err: any) {
+    res.status(400).json({ error: err?.message || 'Не удалось опубликовать отзыв.' });
+  }
 });
 
 // Roblox Public User Lookup Proxy (never requests password/cookie/codes)
@@ -472,11 +907,22 @@ app.post('/api/uploads', requireAuth, upload.single('file'), (req: AuthRequest, 
   }
 });
 
-// Private Authenticated File Download (Owner or Admin only)
-app.get('/api/uploads/:fileId', requireAuth, (req: AuthRequest, res) => {
+// Private Authenticated File Download (Owner, Admin, or Public Review Image)
+app.get('/api/uploads/:fileId', (req: AuthRequest, res) => {
   const fileId = String(req.params.fileId || '');
   if (!isSafeId(fileId)) {
     res.status(400).json({ error: 'Invalid file ID' });
+    return;
+  }
+
+  const isReviewImage = req.query.scope === 'review';
+  const token = extractAuthToken(req);
+  const uid = token ? verifyUserSessionToken(token) : null;
+  const storedUser = uid ? serverDb.getUserByUid(uid) : undefined;
+  const authUser = storedUser ? toAuthUser(storedUser) : undefined;
+
+  if (!isReviewImage && !authUser) {
+    res.status(401).json({ error: 'Unauthorized' });
     return;
   }
 
@@ -488,8 +934,9 @@ app.get('/api/uploads/:fileId', requireAuth, (req: AuthRequest, res) => {
     }
 
     const meta = JSON.parse(fs.readFileSync(metaPath, 'utf8')) as StoredFileMeta;
-    const isReviewImage = req.query.scope === 'review';
-    const allowed = isReviewImage || meta.ownerUid === req.user?.uid || isAdminToken(req.user);
+    const allowed =
+      isReviewImage ||
+      (authUser && (meta.ownerUid === authUser.uid || isAdminUser(authUser)));
 
     if (!allowed) {
       res.status(403).json({ error: 'Forbidden: You do not have permission to view this file' });
@@ -512,7 +959,7 @@ app.get('/api/uploads/:fileId', requireAuth, (req: AuthRequest, res) => {
   }
 });
 
-// --- Admin Auth Routes (Password-only for verified admin email) ---
+// --- Admin Auth Routes (2nd-factor admin passcode for verified admin email) ---
 app.get('/api/admin/auth/status', requireAuth, requireAdminUser, (req: AuthRequest, res) => {
   const hasEnvPass = Boolean(process.env.ADMIN_PASSCODE?.trim());
   const savedRecord = readAdminAuthRecord();
@@ -556,7 +1003,6 @@ app.post('/api/admin/auth/bootstrap', requireAuth, requireAdminUser, (req: AuthR
   };
 
   fs.writeFileSync(ADMIN_AUTH_FILE, JSON.stringify(record, null, 2));
-
   const sessionToken = signAdminSessionToken(req.user.uid, req.user.email || '');
 
   res.json({
@@ -574,7 +1020,6 @@ app.post('/api/admin/auth/verify', requireAuth, requireAdminUser, (req: AuthRequ
   }
 
   const password = String(req.body?.password || '');
-
   const envPass = process.env.ADMIN_PASSCODE?.trim();
   const savedRecord = readAdminAuthRecord();
 
@@ -600,6 +1045,179 @@ app.post('/api/admin/auth/verify', requireAuth, requireAdminUser, (req: AuthRequ
   res.json({ ok: true, sessionToken });
 });
 
+// --- Admin Operations (requireAuth + requireAdmin2FA) ---
+app.get('/api/admin/data', requireAuth, requireAdmin2FA, (_req: AuthRequest, res) => {
+  res.json(serverDb.getAdminDataset());
+});
+
+app.patch('/api/admin/orders/:orderId/status', requireAuth, requireAdmin2FA, (req: AuthRequest, res) => {
+  if (!req.user) return;
+  const orderId = String(req.params.orderId || '');
+  const status = String(req.body?.status || '') as OrderStatus;
+  const allowedStatuses = new Set<OrderStatus>([
+    'pending_payment',
+    'receipt_sent',
+    'under_review',
+    'payment_confirmed',
+    'processing',
+    'completed',
+    'rejected',
+  ]);
+  if (!allowedStatuses.has(status)) {
+    res.status(400).json({ error: 'Недопустимый статус заказа.' });
+    return;
+  }
+  const adminNote = typeof req.body?.adminNote === 'string' ? req.body.adminNote : undefined;
+
+  try {
+    const { order, secretJustUnlocked } = serverDb.updateOrderStatus(
+      req.user,
+      orderId,
+      status,
+      adminNote
+    );
+    sendToUser(order.userId, {
+      type: 'order:updated',
+      orderNumber: order.orderNumber,
+      status: order.status,
+    });
+    sendToAdmins({ type: 'data:sync', scope: 'admin' });
+    if (secretJustUnlocked) {
+      broadcastAll({ type: 'secret_bonus:unlocked' });
+    } else if (status === 'completed') {
+      broadcastAll({ type: 'data:sync', scope: 'public' });
+    }
+    res.json({ order });
+  } catch (err: any) {
+    res.status(400).json({ error: err?.message || 'Ошибка обновления заказа.' });
+  }
+});
+
+app.post('/api/admin/messages', requireAuth, requireAdmin2FA, (req: AuthRequest, res) => {
+  if (!req.user) return;
+  const chatUserId = String(req.body?.chatUserId || '').trim();
+  const text = String(req.body?.text || '').trim();
+  if (!chatUserId || !text) {
+    res.status(400).json({ error: 'Укажите получателя и текст сообщения.' });
+    return;
+  }
+
+  try {
+    const message = serverDb.sendChatMessage({
+      senderUid: req.user.uid,
+      senderRole: 'admin',
+      chatUserId,
+      text,
+    });
+    sendToUser(chatUserId, { type: 'chat:message', chatUserId });
+    sendToAdmins({ type: 'chat:message', chatUserId });
+    res.json({ message });
+  } catch (err: any) {
+    res.status(400).json({ error: err?.message || 'Ошибка отправки сообщения.' });
+  }
+});
+
+app.post('/api/admin/promocodes', requireAuth, requireAdmin2FA, (req: AuthRequest, res) => {
+  if (!req.user) return;
+  try {
+    const promo = serverDb.createAdminPromoCode(req.user, {
+      code: String(req.body?.code || ''),
+      discountPercent: Number(req.body?.discountPercent || 0),
+      discountFixedUzs: Number(req.body?.discountFixedUzs || 0),
+      bonusRobux: Number(req.body?.bonusRobux || 0),
+      maxUses: Number(req.body?.maxUses || 1),
+      expiresAt: typeof req.body?.expiresAt === 'string' ? req.body.expiresAt : undefined,
+    });
+    sendToAdmins({ type: 'data:sync', scope: 'admin' });
+    res.json({ promo });
+  } catch (err: any) {
+    res.status(400).json({ error: err?.message || 'Ошибка создания промокода.' });
+  }
+});
+
+app.post('/api/admin/promocodes/:code/verify', requireAuth, requireAdmin2FA, (req: AuthRequest, res) => {
+  if (!req.user) return;
+  const action = req.body?.action === 'reject' ? 'reject' : 'approve';
+  try {
+    const promo = serverDb.verifyPaidPromo(req.user, String(req.params.code || ''), action);
+    if (promo.creatorUid) {
+      sendToUser(promo.creatorUid, { type: 'data:sync', scope: 'promos' });
+    }
+    sendToAdmins({ type: 'data:sync', scope: 'admin' });
+    res.json({ promo });
+  } catch (err: any) {
+    res.status(400).json({ error: err?.message || 'Ошибка проверки промокода.' });
+  }
+});
+
+app.patch('/api/admin/promocodes/:code/toggle', requireAuth, requireAdmin2FA, (req: AuthRequest, res) => {
+  if (!req.user) return;
+  try {
+    const promo = serverDb.togglePromoCode(req.user, String(req.params.code || ''));
+    sendToAdmins({ type: 'data:sync', scope: 'admin' });
+    res.json({ promo });
+  } catch (err: any) {
+    res.status(400).json({ error: err?.message || 'Ошибка переключения промокода.' });
+  }
+});
+
+app.delete('/api/admin/promocodes/:code', requireAuth, requireAdmin2FA, (req: AuthRequest, res) => {
+  if (!req.user) return;
+  try {
+    serverDb.deletePromoCode(req.user, String(req.params.code || ''));
+    sendToAdmins({ type: 'data:sync', scope: 'admin' });
+    res.json({ ok: true });
+  } catch (err: any) {
+    res.status(400).json({ error: err?.message || 'Ошибка удаления промокода.' });
+  }
+});
+
+app.post('/api/admin/withdrawals/:id/resolve', requireAuth, requireAdmin2FA, (req: AuthRequest, res) => {
+  if (!req.user) return;
+  const nextStatus = req.body?.status === 'rejected' ? 'rejected' : 'completed';
+  try {
+    const withdrawal = serverDb.processPromoWithdrawal(
+      req.user,
+      String(req.params.id || ''),
+      nextStatus
+    );
+    sendToUser(withdrawal.userId, { type: 'data:sync', scope: 'promos' });
+    sendToAdmins({ type: 'data:sync', scope: 'admin' });
+    res.json({ withdrawal });
+  } catch (err: any) {
+    res.status(400).json({ error: err?.message || 'Ошибка обработки заявки.' });
+  }
+});
+
+app.post('/api/admin/pricing', requireAuth, requireAdmin2FA, (req: AuthRequest, res) => {
+  if (!req.user) return;
+  const settings = serverDb.updatePricingSettings(req.user, {
+    minRobuxLimit: Number(req.body?.minRobuxLimit || 40),
+    maxRobuxLimit: Number(req.body?.maxRobuxLimit || 100000),
+    pricePer80: Number(req.body?.pricePer80 || 15000),
+    rateLow: Number(req.body?.rateLow || 200),
+    rateHigh: Number(req.body?.rateHigh || 175),
+  });
+  broadcastAll({ type: 'data:sync', scope: 'public' });
+  res.json({ siteSettings: settings });
+});
+
+app.post('/api/admin/promotions', requireAuth, requireAdmin2FA, (req: AuthRequest, res) => {
+  if (!req.user) return;
+  const result = serverDb.updatePromotionsSettings(req.user, {
+    oldPriceUzs: Number(req.body?.oldPriceUzs || 75000),
+    promoPriceUzs: Number(req.body?.promoPriceUzs || 67000),
+    bonusAmount: Number(req.body?.bonusAmount || 100),
+    expiresAt: String(req.body?.expiresAt || ''),
+    isActive: Boolean(req.body?.isActive),
+    secretTargetUsers: Number(req.body?.secretTargetUsers || 100),
+    secretTargetOrders: Number(req.body?.secretTargetOrders || 100),
+    secretBonusRobux: Number(req.body?.secretBonusRobux || 100),
+  });
+  broadcastAll({ type: 'data:sync', scope: 'public' });
+  res.json(result);
+});
+
 app.post('/api/admin/payment-config', requireAuth, requireAdmin2FA, (req: AuthRequest, res) => {
   const paymentCardNumber = String(req.body?.paymentCardNumber || '').trim().slice(0, 64);
   const paymentPhone = String(req.body?.paymentPhone || '').trim().slice(0, 64);
@@ -615,18 +1233,44 @@ app.post('/api/admin/payment-config', requireAuth, requireAdmin2FA, (req: AuthRe
   };
 
   fs.writeFileSync(PAYMENT_CONFIG_FILE, JSON.stringify(nextConfig, null, 2));
+  serverDb.updateSupportTelegram(nextConfig.supportTelegram);
+  broadcastAll({ type: 'data:sync', scope: 'public' });
   res.json(nextConfig);
 });
 
 app.post('/api/admin/backup', requireAuth, requireAdmin2FA, (req: AuthRequest, res) => {
+  if (!req.user) return;
+  const dbSnapshot = serverDb.exportSafeBackup(req.user);
   const snapshot = {
-    exportedAt: new Date().toISOString(),
-    exportedBy: req.user?.email,
+    ...dbSnapshot,
     paymentConfig: getPaymentConfig(),
     uploadsCount: fs.readdirSync(UPLOADS_META_DIR).length,
-    clientExport: req.body?.snapshot || null,
   };
   res.json(snapshot);
+});
+
+app.post('/api/admin/restore', requireAuth, requireAdmin2FA, (req: AuthRequest, res) => {
+  if (!req.user) return;
+  try {
+    const summary = serverDb.restoreFromBackup(req.user, req.body?.snapshot || req.body);
+    if (req.body?.paymentConfig && typeof req.body.paymentConfig === 'object') {
+      const pc = req.body.paymentConfig as Partial<PaymentConfigRecord>;
+      const nextConfig: PaymentConfigRecord = {
+        paymentCardNumber: String(pc.paymentCardNumber || '4140 8400 0495 6894').slice(0, 64),
+        paymentPhone: String(pc.paymentPhone || '+998 93 934 02 08').slice(0, 64),
+        paymentHolderName: String(pc.paymentHolderName || 'продавец').slice(0, 64),
+        supportTelegram: String(pc.supportTelegram || '@robuxuz_support').slice(0, 64),
+        updatedAt: new Date().toISOString(),
+      };
+      fs.writeFileSync(PAYMENT_CONFIG_FILE, JSON.stringify(nextConfig, null, 2));
+      serverDb.updateSupportTelegram(nextConfig.supportTelegram);
+    }
+    broadcastAll({ type: 'data:sync', scope: 'public' });
+    sendToAdmins({ type: 'data:sync', scope: 'admin' });
+    res.json({ ok: true, ...summary });
+  } catch (err: any) {
+    res.status(400).json({ error: err?.message || 'Не удалось восстановить из резервной копии.' });
+  }
 });
 
 // --- Telegram Bot & Notifications ---
@@ -850,6 +1494,15 @@ function broadcastPresence() {
   }
 }
 
+function broadcastAll(payloadObj: Record<string, unknown>) {
+  const payload = JSON.stringify(payloadObj);
+  for (const client of clients) {
+    if (client.ws.readyState === WebSocket.OPEN) {
+      client.ws.send(payload);
+    }
+  }
+}
+
 function sendToAdmins(payloadObj: Record<string, unknown>) {
   const payload = JSON.stringify(payloadObj);
   for (const client of clients) {
@@ -868,21 +1521,26 @@ function sendToUser(targetUid: string, payloadObj: Record<string, unknown>) {
   }
 }
 
-wss.on('connection', async (ws, req) => {
+wss.on('connection', (ws, req) => {
   try {
     const url = new URL(req.url || '/ws', `http://${req.headers.host || 'localhost'}`);
-    const token = url.searchParams.get('token') || '';
-    if (!token) {
+    const queryToken = url.searchParams.get('token') || '';
+    const cookies = parseCookies(req.headers.cookie);
+    const token = queryToken || cookies[SESSION_COOKIE_NAME] || '';
+
+    const uid = token ? verifyUserSessionToken(token) : null;
+    const stored = uid ? serverDb.getUserByUid(uid) : undefined;
+    if (!stored) {
       ws.close(1008, 'Authentication required');
       return;
     }
 
-    const decoded = await adminAuth.verifyIdToken(token);
+    const authUser = toAuthUser(stored);
     const clientInfo: ConnectedClient = {
       ws,
-      uid: decoded.uid,
-      email: decoded.email || '',
-      isAdmin: isAdminToken(decoded),
+      uid: authUser.uid,
+      email: authUser.email,
+      isAdmin: isAdminUser(authUser),
     };
     clients.add(clientInfo);
     broadcastPresence();
@@ -894,7 +1552,6 @@ wss.on('connection', async (ws, req) => {
           chatUserId?: string;
           orderNumber?: string;
           status?: string;
-          messageId?: string;
         };
 
         if (msg.type === 'chat:message' && msg.chatUserId) {
@@ -905,30 +1562,12 @@ wss.on('connection', async (ws, req) => {
             sendToAdmins({ type: 'chat:message', chatUserId: clientInfo.uid });
           }
         } else if (msg.type === 'chat:read' && msg.chatUserId) {
-          sendToUser(msg.chatUserId, { type: 'chat:read', chatUserId: msg.chatUserId });
-          sendToAdmins({ type: 'chat:read', chatUserId: msg.chatUserId });
-        } else if (msg.type === 'order:new') {
-          sendToAdmins({
-            type: 'order:new',
-            orderNumber: msg.orderNumber || '',
-            userId: clientInfo.uid,
-          });
-        } else if (msg.type === 'order:receipt') {
-          sendToAdmins({
-            type: 'order:receipt',
-            orderNumber: msg.orderNumber || '',
-            userId: clientInfo.uid,
-          });
-        } else if (msg.type === 'order:updated' && clientInfo.isAdmin && msg.chatUserId) {
-          sendToUser(msg.chatUserId, {
-            type: 'order:updated',
-            orderNumber: msg.orderNumber || '',
-            status: msg.status || '',
-          });
-        } else if (msg.type === 'secret_bonus:unlocked' && clientInfo.isAdmin) {
-          const payload = JSON.stringify({ type: 'secret_bonus:unlocked' });
-          for (const c of clients) {
-            if (c.ws.readyState === WebSocket.OPEN) c.ws.send(payload);
+          if (clientInfo.isAdmin) {
+            serverDb.markChatRead('admin', msg.chatUserId);
+            sendToUser(msg.chatUserId, { type: 'chat:read', chatUserId: msg.chatUserId });
+          } else if (msg.chatUserId === clientInfo.uid) {
+            serverDb.markChatRead('user', clientInfo.uid);
+            sendToAdmins({ type: 'chat:read', chatUserId: clientInfo.uid });
           }
         }
       } catch {
@@ -941,7 +1580,7 @@ wss.on('connection', async (ws, req) => {
       broadcastPresence();
     });
   } catch {
-    ws.close(1008, 'Invalid token');
+    ws.close(1008, 'Invalid session');
   }
 });
 

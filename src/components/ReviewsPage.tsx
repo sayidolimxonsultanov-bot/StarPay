@@ -1,12 +1,11 @@
 import { useState } from 'react';
 import { Star, ShieldCheck, UploadCloud } from 'lucide-react';
-import { collection, doc, setDoc, serverTimestamp } from 'firebase/firestore';
-import { db } from '../lib/firebase';
+import { apiFetch, apiJson } from '../lib/api';
 import { useApp } from '../context/AppContext';
 import { SecureFilePreview } from './SecureFilePreview';
 
 export function ReviewsPage() {
-  const { user, profile, orders, reviews, t, getIdToken, pushToast } = useApp();
+  const { user, orders, reviews, t, refreshPublicData, pushToast } = useApp();
 
   const completedOrders = orders.filter(
     (o) => o.userId === user?.uid && o.status === 'completed'
@@ -24,38 +23,29 @@ export function ReviewsPage() {
     try {
       let imageId = '';
       if (imageFile) {
-        const token = await getIdToken();
-        if (token) {
-          const fd = new FormData();
-          fd.append('file', imageFile);
-          const up = await fetch('/api/uploads', {
-            method: 'POST',
-            headers: { Authorization: `Bearer ${token}` },
-            body: formDataHelper(imageFile),
-          });
-          if (up.ok) {
-            const data = await up.json();
-            imageId = data.fileId;
-          }
+        const up = await apiFetch('/api/uploads', {
+          method: 'POST',
+          body: formDataHelper(imageFile),
+        });
+        if (up.ok) {
+          const data = await up.json();
+          imageId = data.fileId;
         }
       }
 
-      const payload: Record<string, unknown> = {
-        userId: user.uid,
-        orderId: selectedOrderId,
-        authorUsername: profile?.username || user.displayName || 'Player',
-        authorAvatar: profile?.avatarUrl || '/src/assets/images/avatar_gamer_uz_1796357150432.jpg',
-        rating,
-        text: text.trim(),
-        verifiedPurchase: true,
-        createdAt: serverTimestamp(),
-      };
-      if (imageId) payload.imageId = imageId;
-
-      await setDoc(doc(collection(db, 'reviews')), payload);
+      await apiJson('/api/reviews', {
+        method: 'POST',
+        body: JSON.stringify({
+          orderId: selectedOrderId,
+          rating,
+          text: text.trim(),
+          ...(imageId ? { imageId } : {}),
+        }),
+      });
       setText('');
       setImageFile(null);
       setSelectedOrderId('');
+      await refreshPublicData();
       pushToast('Отзыв опубликован!', undefined, 'success');
     } catch (err: any) {
       pushToast('Ошибка публикации отзыва', err?.message, 'error');

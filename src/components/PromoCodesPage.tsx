@@ -15,19 +15,7 @@ import {
   Clock,
   Send,
 } from 'lucide-react';
-import {
-  collection,
-  doc,
-  getDoc,
-  setDoc,
-  updateDoc,
-  onSnapshot,
-  query,
-  where,
-  runTransaction,
-  serverTimestamp,
-} from 'firebase/firestore';
-import { db } from '../lib/firebase';
+import { apiFetch, apiJson } from '../lib/api';
 import { useApp } from '../context/AppContext';
 import {
   PROMO_CREATION_FEE_UZS,
@@ -55,7 +43,7 @@ export function PromoCodesPage() {
     formatPrice,
     getIdToken,
     pushToast,
-    wsSocket,
+    wsEventTick,
     t,
   } = useApp();
 
@@ -98,10 +86,10 @@ export function PromoCodesPage() {
     }
   }, [profile?.robloxUsername]);
 
-  // Fetch public payment requisites when paying for promo creation
+  // Fetch payment requisites when paying for promo creation
   useEffect(() => {
     if (!activePaymentCode || paymentConfig) return;
-    fetch('/api/payment-config')
+    apiFetch('/api/config/payment')
       .then((r) => (r.ok ? r.json() : null))
       .then((data) => {
         if (data) setPaymentConfig(data as PaymentConfig);
@@ -109,53 +97,29 @@ export function PromoCodesPage() {
       .catch(() => {});
   }, [activePaymentCode, paymentConfig]);
 
-  // Listen to user's own created promo codes & withdrawal requests
+  const loadMyPromos = async () => {
+    if (!user) return;
+    try {
+      const data = await apiJson<{
+        promoCodes: PromoCodeRecord[];
+        promoWithdrawals: PromoWithdrawalRecord[];
+      }>('/api/promocodes/mine');
+      setMyPromoCodes(data.promoCodes || []);
+      setMyWithdrawals(data.promoWithdrawals || []);
+    } catch {
+      // Non-blocking
+    }
+  };
+
+  // Fetch user's own created promo codes & withdrawal requests
   useEffect(() => {
     if (!user) {
       setMyPromoCodes([]);
       setMyWithdrawals([]);
       return;
     }
-
-    const unsubPromos = onSnapshot(
-      query(collection(db, 'promo_codes'), where('creatorUid', '==', user.uid)),
-      (snap) => {
-        const list = snap.docs.map((d) => ({
-          id: d.id,
-          ...(d.data() as Omit<PromoCodeRecord, 'id'>),
-        }));
-        list.sort((a, b) => {
-          const at = a.createdAt?.toMillis?.() || 0;
-          const bt = b.createdAt?.toMillis?.() || 0;
-          return bt - at;
-        });
-        setMyPromoCodes(list);
-      },
-      () => {}
-    );
-
-    const unsubWithdrawals = onSnapshot(
-      query(collection(db, 'promo_withdrawals'), where('userId', '==', user.uid)),
-      (snap) => {
-        const list = snap.docs.map((d) => ({
-          id: d.id,
-          ...(d.data() as Omit<PromoWithdrawalRecord, 'id'>),
-        }));
-        list.sort((a, b) => {
-          const at = a.createdAt?.toMillis?.() || 0;
-          const bt = b.createdAt?.toMillis?.() || 0;
-          return bt - at;
-        });
-        setMyWithdrawals(list);
-      },
-      () => {}
-    );
-
-    return () => {
-      unsubPromos();
-      unsubWithdrawals();
-    };
-  }, [user]);
+    void loadMyPromos();
+  }, [user, wsEventTick]);
 
   const handleCheck = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -171,31 +135,13 @@ export function PromoCodesPage() {
     setFoundPromo(null);
 
     try {
-      const snap = await getDoc(doc(db, 'promo_codes', code));
-      if (!snap.exists()) {
-        setErrorMsg('Промокод не найден в базе данных.');
-        return;
-      }
-      const data = { id: snap.id, ...(snap.data() as Omit<PromoCodeRecord, 'id'>) };
-      if (!data.isActive) {
-        if (data.paymentStatus === 'pending_payment' || data.paymentStatus === 'under_review') {
-          setErrorMsg('Этот промокод ожидает подтверждения оплаты (5 000 сум) администратором.');
-        } else {
-          setErrorMsg('Этот промокод сейчас отключён администратором.');
-        }
-        return;
-      }
-      if (data.usedCount >= data.maxUses) {
-        setErrorMsg('Лимит использований промокода исчерпан.');
-        return;
-      }
-      if (data.expiresAt && new Date(data.expiresAt).getTime() < Date.now()) {
-        setErrorMsg('Срок действия промокода истёк.');
-        return;
-      }
-      setFoundPromo(data);
-    } catch {
-      setErrorMsg('Не удалось проверить промокод.');
+      const { promo } = await apiJson<{ promo: PromoCodeRecord }>('/api/promocodes/check', {
+        method: 'POST',
+        body: JSON.stringify({ code }),
+      });
+      setFoundPromo(promo);
+    } catch (err: any) {
+      setErrorMsg(err?.message || 'Не удалось проверить промокод.');
     } finally {
       setChecking(false);
     }
@@ -218,34 +164,13 @@ export function PromoCodesPage() {
     setCreatingPromo(true);
     setCreateError('');
     try {
-      const promoRef = doc(db, 'promo_codes', clean);
-      const existing = await getDoc(promoRef);
-      if (existing.exists()) {
-        setCreateError(`Промокод ${clean} уже занят. Выберите другое название.`);
-        return;
-      }
-
-      await setDoc(promoRef, {
-        code: clean,
-        discountPercent: discountPct,
-        discountFixedUzs: 0,
-        bonusRobux: 0,
-        maxUses: 1000,
-        usedCount: 0,
-        isActive: false,
-        creatorUid: user.uid,
-        creatorEmail: user.email || `${user.uid}@starpay.uz`,
-        creatorName: (profile?.username || user.displayName || 'Player').slice(0, 64),
-        minOrderRobux: safeMinRobux,
-        creationFeeUzs: PROMO_CREATION_FEE_UZS,
-        paymentMethod,
-        paymentStatus: 'pending_payment',
-        creatorRewardPerUse: PROMO_CREATOR_REWARD_ROBUX,
-        creatorUsesCount: 0,
-        creatorBalanceRobux: 0,
-        creatorWithdrawnRobux: 0,
-        createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
+      await apiJson('/api/promocodes/create', {
+        method: 'POST',
+        body: JSON.stringify({
+          code: clean,
+          minOrderRobux: safeMinRobux,
+          paymentMethod,
+        }),
       });
 
       void sendTelegramNotify(getIdToken, {
@@ -258,6 +183,7 @@ export function PromoCodesPage() {
       setNewCode('');
       setActivePaymentCode(clean);
       setReceiptFile(null);
+      await loadMyPromos();
       pushToast(
         `Промокод ${clean} создан!`,
         `Оплатите 5 000 сум и загрузите чек для активации.`,
@@ -274,14 +200,11 @@ export function PromoCodesPage() {
     if (!user || !activePaymentCode || !receiptFile) return;
     setUploadingReceipt(true);
     try {
-      const token = await getIdToken();
-      if (!token) throw new Error('Требуется авторизация.');
       const formData = new FormData();
       formData.append('file', receiptFile);
 
-      const uploadResp = await fetch('/api/uploads', {
+      const uploadResp = await apiFetch('/api/uploads', {
         method: 'POST',
-        headers: { Authorization: `Bearer ${token}` },
         body: formData,
       });
       const uploadData = await uploadResp.json();
@@ -289,22 +212,11 @@ export function PromoCodesPage() {
         throw new Error(uploadData.error || 'Не удалось загрузить чек.');
       }
 
-      await updateDoc(doc(db, 'promo_codes', activePaymentCode), {
-        receiptId: uploadData.fileId,
-        receiptFileName: uploadData.fileName,
-        receiptMimeType: uploadData.mimeType,
-        paymentStatus: 'under_review',
-        updatedAt: serverTimestamp(),
+      await apiJson(`/api/promocodes/${encodeURIComponent(activePaymentCode)}/receipt`, {
+        method: 'POST',
+        body: JSON.stringify({ fileId: uploadData.fileId }),
       });
 
-      if (wsSocket && wsSocket.readyState === WebSocket.OPEN) {
-        wsSocket.send(
-          JSON.stringify({
-            type: 'order:receipt',
-            orderNumber: `PROMO-${activePaymentCode}`,
-          })
-        );
-      }
       void sendTelegramNotify(getIdToken, {
         event: 'order_receipt',
         orderNumber: `PROMO-${activePaymentCode}`,
@@ -320,6 +232,7 @@ export function PromoCodesPage() {
       );
       setActivePaymentCode(null);
       setReceiptFile(null);
+      await loadMyPromos();
     } catch (err: any) {
       pushToast('Ошибка отправки чека', err?.message, 'error');
     } finally {
@@ -372,52 +285,12 @@ export function PromoCodesPage() {
 
     setWithdrawing(true);
     try {
-      const withdrawalRef = doc(collection(db, 'promo_withdrawals'));
-      const promoRef = doc(db, 'promo_codes', promo.code);
-
-      await runTransaction(db, async (tx) => {
-        const snap = await tx.get(promoRef);
-        if (!snap.exists()) throw new Error('Промокод не найден.');
-        const data = snap.data() as PromoCodeRecord;
-        if (data.creatorUid !== user.uid) throw new Error('Нет доступа к этому промокоду.');
-        const curUses = data.creatorUsesCount || 0;
-        const curBalance = data.creatorBalanceRobux || 0;
-        const curWithdrawn = data.creatorWithdrawnRobux || 0;
-        if (curUses < PROMO_WITHDRAW_MIN_USES) {
-          throw new Error(`Вывод доступен только с ${PROMO_WITHDRAW_MIN_USES}-го использования.`);
-        }
-        if (curBalance < PROMO_CREATOR_REWARD_ROBUX) {
-          throw new Error('Недостаточно бонусных Robux для вывода.');
-        }
-
-        tx.update(promoRef, {
-          creatorBalanceRobux: 0,
-          creatorWithdrawnRobux: curWithdrawn + curBalance,
-          updatedAt: serverTimestamp(),
-        });
-
-        tx.set(withdrawalRef, {
-          userId: user.uid,
-          userEmail: user.email || `${user.uid}@starpay.uz`,
-          promoCode: promo.code,
+      await apiJson(`/api/promocodes/${encodeURIComponent(promo.code)}/withdraw`, {
+        method: 'POST',
+        body: JSON.stringify({
           robloxUsername: withdrawRobloxUser.username,
           robloxUserId: withdrawRobloxUser.userId,
-          amountRobux: curBalance,
-          status: 'pending',
-          createdAt: serverTimestamp(),
-          updatedAt: serverTimestamp(),
-        });
-      });
-
-      await setDoc(doc(collection(db, 'notifications')), {
-        userId: user.uid,
-        type: 'bonus',
-        title: `Заявка на вывод ${balance} R$ создана`,
-        body: `Промокод ${promo.code} → аккаунт ${withdrawRobloxUser.username}. Администратор отправит Robux в ближайшее время.`,
-        isMarketing: false,
-        isRead: false,
-        linkTab: 'promocodes',
-        createdAt: serverTimestamp(),
+        }),
       });
 
       void sendTelegramNotify(getIdToken, {
@@ -434,6 +307,7 @@ export function PromoCodesPage() {
       );
       setWithdrawTargetCode(null);
       setWithdrawRobloxUser(null);
+      await loadMyPromos();
     } catch (err: any) {
       pushToast('Ошибка вывода', err?.message || 'Не удалось оформить вывод.', 'error');
     } finally {

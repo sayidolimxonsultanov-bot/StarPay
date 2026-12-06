@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react';
 import { FileText, ExternalLink, Loader2 } from 'lucide-react';
+import { apiFetch } from '../lib/api';
 import { useApp } from '../context/AppContext';
 
 export function SecureFilePreview({
@@ -15,7 +16,7 @@ export function SecureFilePreview({
   scope?: 'private' | 'review';
   compact?: boolean;
 }) {
-  const { getIdToken } = useApp();
+  const { user } = useApp();
   const [objectUrl, setObjectUrl] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState(false);
@@ -28,21 +29,11 @@ export function SecureFilePreview({
       try {
         setLoading(true);
         setError(false);
-        const token = await getIdToken();
-        if (!token) {
-          setError(true);
-          return;
-        }
-        const resp = await fetch(
-          `/api/uploads/${encodeURIComponent(fileId)}?scope=${scope}`,
-          {
-            headers: {
-              Authorization: `Bearer ${token}`,
-            },
-          }
+        const resp = await apiFetch(
+          `/api/uploads/${encodeURIComponent(fileId)}?scope=${scope}`
         );
         if (!resp.ok) {
-          setError(true);
+          if (active) setError(true);
           return;
         }
         const blob = await resp.blob();
@@ -62,7 +53,7 @@ export function SecureFilePreview({
       active = false;
       if (urlToRevoke) URL.revokeObjectURL(urlToRevoke);
     };
-  }, [fileId, scope, getIdToken]);
+  }, [fileId, scope, user?.uid]);
 
   if (loading) {
     return (

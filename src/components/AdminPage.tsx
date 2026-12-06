@@ -18,25 +18,12 @@ import {
   Send,
   Trash2,
   LogOut,
-  MailWarning,
   Bot,
   Copy,
   RefreshCw,
+  UploadCloud,
 } from 'lucide-react';
-import {
-  collection,
-  doc,
-  setDoc,
-  updateDoc,
-  deleteDoc,
-  query,
-  orderBy,
-  onSnapshot,
-  serverTimestamp,
-  limit,
-  runTransaction,
-} from 'firebase/firestore';
-import { db, handleFirestoreError, OperationType } from '../lib/firebase';
+import { apiFetch, apiJson } from '../lib/api';
 import { useApp } from '../context/AppContext';
 import { DEFAULT_PROMO_EXPIRES_AT, formatUzs } from '../lib/pricing';
 import { ORDER_STATUS_LABELS } from '../i18n/translations';
@@ -78,10 +65,10 @@ export function AdminPage() {
     language,
     getIdToken,
     setAuthModalOpen,
-    signInWithGoogle,
-    resendEmailVerification,
+    refreshPublicData,
+    refreshUserData,
     pushToast,
-    wsSocket,
+    wsEventTick,
     navigate,
   } = useApp();
 
@@ -293,95 +280,36 @@ export function AdminPage() {
     });
   }, [adminSession, user, getIdToken]);
 
-  // Subscribe to admin collections ONLY after 2FA session is unlocked
+  const fetchAdminDataset = async (session = adminSession) => {
+    if (!isAdmin || !session) return;
+    try {
+      const data = await apiJson<{
+        users: UserRecord[];
+        orders: OrderRecord[];
+        receipts: ReceiptRecord[];
+        messages: ChatMessageRecord[];
+        promoCodes: PromoCodeRecord[];
+        promoWithdrawals: PromoWithdrawalRecord[];
+        adminLogs: AdminLogRecord[];
+      }>('/api/admin/data', {
+        headers: { 'X-Admin-Session': session },
+      });
+      setAllUsers(data.users || []);
+      setAllReceipts(data.receipts || []);
+      setAllMessages(data.messages || []);
+      setPromoCodes(data.promoCodes || []);
+      setPromoWithdrawals(data.promoWithdrawals || []);
+      setAdminLogs(data.adminLogs || []);
+    } catch (err: any) {
+      pushToast('Ошибка загрузки данных админки', err?.message, 'error');
+    }
+  };
+
+  // Load admin data when 2FA session is unlocked or WebSocket events arrive
   useEffect(() => {
     if (!isAdmin || !adminSession) return;
-
-    const u1 = onSnapshot(
-      query(collection(db, 'users'), orderBy('createdAt', 'desc'), limit(200)),
-      (s) => setAllUsers(s.docs.map((d) => d.data() as UserRecord)),
-      (err) => handleFirestoreError(err, OperationType.LIST, 'users')
-    );
-
-    const u2 = onSnapshot(
-      query(collection(db, 'receipts'), orderBy('createdAt', 'desc'), limit(150)),
-      (s) =>
-        setAllReceipts(
-          s.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<ReceiptRecord, 'id'>) }))
-        ),
-      (err) => handleFirestoreError(err, OperationType.LIST, 'receipts')
-    );
-
-    const u3 = onSnapshot(
-      query(collection(db, 'messages'), orderBy('createdAt', 'asc'), limit(300)),
-      (s) =>
-        setAllMessages(
-          s.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<ChatMessageRecord, 'id'>) }))
-        ),
-      (err) => handleFirestoreError(err, OperationType.LIST, 'messages')
-    );
-
-    const u4 = onSnapshot(
-      query(collection(db, 'promo_codes'), orderBy('createdAt', 'desc'), limit(100)),
-      (s) =>
-        setPromoCodes(
-          s.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<PromoCodeRecord, 'id'>) }))
-        ),
-      (err) => handleFirestoreError(err, OperationType.LIST, 'promo_codes')
-    );
-
-    const u5 = onSnapshot(
-      query(collection(db, 'promo_withdrawals'), orderBy('createdAt', 'desc'), limit(100)),
-      (s) =>
-        setPromoWithdrawals(
-          s.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<PromoWithdrawalRecord, 'id'>) }))
-        ),
-      (err) => handleFirestoreError(err, OperationType.LIST, 'promo_withdrawals')
-    );
-
-    const u6 = onSnapshot(
-      query(collection(db, 'admin_logs'), orderBy('createdAt', 'desc'), limit(100)),
-      (s) =>
-        setAdminLogs(
-          s.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<AdminLogRecord, 'id'>) }))
-        ),
-      (err) => handleFirestoreError(err, OperationType.LIST, 'admin_logs')
-    );
-
-    return () => {
-      u1();
-      u2();
-      u3();
-      u4();
-      u5();
-      u6();
-    };
-  }, [isAdmin, adminSession]);
-
-  const logAction = async (action: string, targetType: string, targetId: string, details: string) => {
-    if (!user) return;
-    try {
-      await setDoc(doc(collection(db, 'admin_logs')), {
-        adminUid: user.uid,
-        adminEmail: user.email || '',
-        action,
-        targetType,
-        targetId,
-        details: details.slice(0, 500),
-        createdAt: serverTimestamp(),
-      });
-    } catch {
-      // Non-blocking
-    }
-  };
-
-  const handleGoogleAdminSignIn = async () => {
-    try {
-      await signInWithGoogle(true);
-    } catch {
-      setAuthModalOpen(true);
-    }
-  };
+    void fetchAdminDataset(adminSession);
+  }, [isAdmin, adminSession, wsEventTick]);
 
   if (!user) {
     return (
@@ -399,16 +327,10 @@ export function AdminPage() {
         </p>
         <div className="flex flex-wrap items-center justify-center gap-3 pt-2">
           <button
-            onClick={handleGoogleAdminSignIn}
-            className="px-6 py-3 rounded-xl bg-gradient-to-r from-violet-600 to-blue-600 hover:from-violet-500 hover:to-blue-500 text-white font-semibold text-sm cursor-pointer shadow-lg shadow-violet-600/20"
-          >
-            Войти через Google
-          </button>
-          <button
             onClick={() => setAuthModalOpen(true)}
-            className="px-5 py-3 rounded-xl border border-slate-300 dark:border-white/15 text-slate-700 dark:text-slate-200 font-semibold text-sm cursor-pointer hover:bg-slate-100 dark:hover:bg-white/5"
+            className="px-6 py-3 rounded-xl bg-gradient-to-r from-[#2E7472] to-teal-600 text-white font-semibold text-sm cursor-pointer shadow-lg shadow-teal-600/20"
           >
-            Email и пароль
+            Войти по Email и паролю
           </button>
         </div>
       </div>
@@ -416,49 +338,23 @@ export function AdminPage() {
   }
 
   if (!isAdmin) {
-    const isAdminEmailUnverified =
-      user.email?.toLowerCase() === 'sayidolimxon.sultanov@gmail.com' && !user.emailVerified;
-
     return (
       <div className="max-w-lg mx-auto px-4 py-16 text-center space-y-4">
-        {isAdminEmailUnverified ? (
-          <MailWarning className="w-12 h-12 mx-auto text-amber-500" />
-        ) : (
-          <XCircle className="w-12 h-12 mx-auto text-rose-500" />
-        )}
+        <XCircle className="w-12 h-12 mx-auto text-rose-500" />
         <h1 className="font-display text-2xl font-bold text-slate-900 dark:text-white">
-          {isAdminEmailUnverified ? 'Подтвердите Gmail для админ-кабинета' : 'Доступ запрещён (403)'}
+          Доступ запрещён (403)
         </h1>
         <p className="text-sm text-slate-500 dark:text-slate-400 leading-relaxed">
-          {isAdminEmailUnverified ? (
-            <>
-              Вы вошли как <strong className="text-slate-800 dark:text-slate-200">{user.email}</strong>, но адрес ещё не подтверждён. Подтвердите письмо на почте или выполните вход через кнопку Google для мгновенного доступа.
-            </>
-          ) : (
-            <>
-              Вы вошли как <strong className="text-slate-800 dark:text-slate-200">{user.email}</strong>. Админ-кабинет привязан только к{' '}
-              <strong className="text-slate-800 dark:text-slate-200">sayidolimxon.sultanov@gmail.com</strong>.
-            </>
-          )}
+          Вы вошли как <strong className="text-slate-800 dark:text-slate-200">{user.email}</strong>. Админ-кабинет привязан только к{' '}
+          <strong className="text-slate-800 dark:text-slate-200">sayidolimxon.sultanov@gmail.com</strong>.
         </p>
         <div className="flex flex-wrap items-center justify-center gap-3 pt-2">
           <button
-            onClick={handleGoogleAdminSignIn}
-            className="px-5 py-2.5 rounded-xl bg-gradient-to-r from-violet-600 to-blue-600 text-white text-sm font-semibold cursor-pointer"
+            onClick={() => setAuthModalOpen(true)}
+            className="px-5 py-2.5 rounded-xl bg-gradient-to-r from-[#2E7472] to-teal-600 text-white text-sm font-semibold cursor-pointer"
           >
-            {isAdminEmailUnverified ? 'Войти через Google' : 'Сменить аккаунт (Google)'}
+            Войти в другой аккаунт
           </button>
-          {isAdminEmailUnverified && (
-            <button
-              onClick={async () => {
-                await resendEmailVerification();
-                pushToast('Письмо подтверждения отправлено', user.email || undefined, 'success');
-              }}
-              className="px-5 py-2.5 rounded-xl bg-amber-400 text-slate-950 text-sm font-bold cursor-pointer"
-            >
-              Отправить письмо повторно
-            </button>
-          )}
           <button
             onClick={() => navigate('home')}
             className="px-5 py-2.5 rounded-xl bg-slate-200 dark:bg-white/10 text-sm font-semibold cursor-pointer"
@@ -611,134 +507,15 @@ export function AdminPage() {
     note?: string
   ) => {
     try {
-      const wasCompleted = order.status === 'completed';
-      await updateDoc(doc(db, 'orders', order.id), {
-        status: nextStatus,
-        ...(note !== undefined ? { adminNote: note } : {}),
-        updatedAt: serverTimestamp(),
+      await apiJson(`/api/admin/orders/${encodeURIComponent(order.id)}/status`, {
+        method: 'PATCH',
+        headers: { 'X-Admin-Session': adminSession },
+        body: JSON.stringify({
+          status: nextStatus,
+          ...(note !== undefined ? { adminNote: note } : {}),
+        }),
       });
-
-      if (order.receiptId && (nextStatus === 'payment_confirmed' || nextStatus === 'completed')) {
-        await updateDoc(doc(db, 'receipts', order.receiptId), { status: 'verified' }).catch(() => {});
-      } else if (order.receiptId && nextStatus === 'rejected') {
-        await updateDoc(doc(db, 'receipts', order.receiptId), { status: 'rejected' }).catch(() => {});
-      }
-
-      // Increment completedOrdersCount once when marking completed
-      if (!wasCompleted && nextStatus === 'completed') {
-        await runTransaction(db, async (tx) => {
-          const sRef = doc(db, 'site_settings', 'public');
-          const sSnap = await tx.get(sRef);
-          if (sSnap.exists()) {
-            const cur = sSnap.data();
-            const nextCompleted = (cur.completedOrdersCount || 0) + 1;
-            const unlocked =
-              Boolean(cur.secretBonusUnlocked) ||
-              (nextCompleted >= (cur.secretTargetOrders || 100) &&
-                (cur.registeredUsersCount || 0) >= (cur.secretTargetUsers || 100));
-            tx.update(sRef, {
-              completedOrdersCount: nextCompleted,
-              secretBonusUnlocked: unlocked,
-              updatedAt: serverTimestamp(),
-            });
-            if (unlocked && !cur.secretBonusUnlocked && wsSocket?.readyState === WebSocket.OPEN) {
-              wsSocket.send(JSON.stringify({ type: 'secret_bonus:unlocked' }));
-            }
-          }
-        });
-      }
-
-      // Credit +10 Robux to referral promo creator once when friend's payment is confirmed/completed
-      if (
-        order.promoCode &&
-        !order.referralRewarded &&
-        (nextStatus === 'payment_confirmed' || nextStatus === 'completed')
-      ) {
-        try {
-          let rewardedCreatorUid: string | null = null;
-          let rewardedAmount = 10;
-          let rewardedUses = 0;
-
-          await runTransaction(db, async (tx) => {
-            const pRef = doc(db, 'promo_codes', order.promoCode!);
-            const oRef = doc(db, 'orders', order.id);
-            const [pSnap, oSnap] = await Promise.all([tx.get(pRef), tx.get(oRef)]);
-            if (!pSnap.exists() || !oSnap.exists()) return;
-            const pData = pSnap.data() as PromoCodeRecord;
-            const oData = oSnap.data() as OrderRecord;
-            if (oData.referralRewarded) return;
-            if (!pData.creatorUid || pData.creatorUid === order.userId) return;
-
-            rewardedAmount = pData.creatorRewardPerUse || 10;
-            rewardedUses = (pData.creatorUsesCount || 0) + 1;
-            const nextBal = (pData.creatorBalanceRobux || 0) + rewardedAmount;
-            rewardedCreatorUid = pData.creatorUid;
-
-            tx.update(pRef, {
-              creatorUsesCount: rewardedUses,
-              creatorBalanceRobux: nextBal,
-              updatedAt: serverTimestamp(),
-            });
-            tx.update(oRef, {
-              referralRewarded: true,
-              updatedAt: serverTimestamp(),
-            });
-          });
-
-          if (rewardedCreatorUid) {
-            await setDoc(doc(collection(db, 'bonuses')), {
-              userId: rewardedCreatorUid,
-              type: 'promo_code',
-              amountRobux: rewardedAmount,
-              orderId: order.id,
-              description: `Друг использовал промокод ${order.promoCode} (${order.orderNumber})`,
-              createdAt: serverTimestamp(),
-            });
-
-            await setDoc(doc(collection(db, 'notifications')), {
-              userId: rewardedCreatorUid,
-              type: 'bonus',
-              title: `+${rewardedAmount} R$ за использование промокода ${order.promoCode}`,
-              body: `Друг оплатил заказ ${order.orderNumber}. Использований: ${rewardedUses}/3 (${rewardedUses >= 3 ? 'вывод открыт!' : `до вывода ещё ${3 - rewardedUses}`}).`,
-              isMarketing: false,
-              isRead: false,
-              linkTab: 'promocodes',
-              createdAt: serverTimestamp(),
-            });
-          }
-        } catch {
-          // Non-blocking if promo record missing
-        }
-      }
-
-      await setDoc(doc(collection(db, 'notifications')), {
-        userId: order.userId,
-        type: 'order',
-        title: `Статус заказа ${order.orderNumber} изменён`,
-        body: `Новый статус: ${ORDER_STATUS_LABELS[language][nextStatus]}`,
-        isMarketing: false,
-        isRead: false,
-        linkTab: 'orders',
-        createdAt: serverTimestamp(),
-      });
-
-      if (wsSocket && wsSocket.readyState === WebSocket.OPEN) {
-        wsSocket.send(
-          JSON.stringify({
-            type: 'order:updated',
-            chatUserId: order.userId,
-            orderNumber: order.orderNumber,
-            status: nextStatus,
-          })
-        );
-      }
-
-      await logAction(
-        `order_status_${nextStatus}`,
-        'order',
-        order.id,
-        `Order ${order.orderNumber} -> ${nextStatus}`
-      );
+      await Promise.all([fetchAdminDataset(), refreshUserData(), refreshPublicData()]);
       pushToast('Статус заказа обновлён', `${order.orderNumber} -> ${ORDER_STATUS_LABELS[language][nextStatus]}`, 'success');
     } catch (err: any) {
       pushToast('Ошибка обновления статуса', err?.message, 'error');
@@ -763,32 +540,16 @@ export function AdminPage() {
     e.preventDefault();
     if (!activeChatUid || !adminReplyText.trim() || !user) return;
     try {
-      await setDoc(doc(collection(db, 'messages')), {
-        chatUserId: activeChatUid,
-        senderId: user.uid,
-        senderRole: 'admin',
-        senderName: 'Администратор StarPay',
-        text: adminReplyText.trim(),
-        readByAdmin: true,
-        readByUser: false,
-        createdAt: serverTimestamp(),
+      await apiJson('/api/admin/messages', {
+        method: 'POST',
+        headers: { 'X-Admin-Session': adminSession },
+        body: JSON.stringify({
+          chatUserId: activeChatUid,
+          text: adminReplyText.trim(),
+        }),
       });
-
-      await setDoc(doc(collection(db, 'notifications')), {
-        userId: activeChatUid,
-        type: 'chat',
-        title: 'Новое сообщение от администратора',
-        body: adminReplyText.trim().slice(0, 120),
-        isMarketing: false,
-        isRead: false,
-        linkTab: 'chat',
-        createdAt: serverTimestamp(),
-      });
-
-      if (wsSocket && wsSocket.readyState === WebSocket.OPEN) {
-        wsSocket.send(JSON.stringify({ type: 'chat:message', chatUserId: activeChatUid }));
-      }
       setAdminReplyText('');
+      await fetchAdminDataset();
     } catch (err: any) {
       pushToast('Ошибка отправки ответа', err?.message, 'error');
     }
@@ -799,20 +560,20 @@ export function AdminPage() {
     const clean = newCode.trim().toUpperCase().replace(/[^A-Z0-9_\-]/g, '');
     if (clean.length < 2) return;
     try {
-      await setDoc(doc(db, 'promo_codes', clean), {
-        code: clean,
-        discountPercent: Number(newDiscountPct) || 0,
-        discountFixedUzs: Number(newDiscountFixed) || 0,
-        bonusRobux: Number(newBonusRobux) || 0,
-        maxUses: Math.max(1, Number(newMaxUses) || 1),
-        usedCount: 0,
-        ...(newExpires ? { expiresAt: newExpires } : {}),
-        isActive: true,
-        createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
+      await apiJson('/api/admin/promocodes', {
+        method: 'POST',
+        headers: { 'X-Admin-Session': adminSession },
+        body: JSON.stringify({
+          code: clean,
+          discountPercent: Number(newDiscountPct) || 0,
+          discountFixedUzs: Number(newDiscountFixed) || 0,
+          bonusRobux: Number(newBonusRobux) || 0,
+          maxUses: Math.max(1, Number(newMaxUses) || 1),
+          ...(newExpires ? { expiresAt: newExpires } : {}),
+        }),
       });
-      await logAction('create_promo_code', 'promo_code', clean, `Bonus ${newBonusRobux} R$, maxUses ${newMaxUses}`);
       setNewCode('');
+      await fetchAdminDataset();
       pushToast(`Промокод ${clean} создан`, undefined, 'success');
     } catch (err: any) {
       pushToast('Ошибка создания промокода', err?.message, 'error');
@@ -821,24 +582,12 @@ export function AdminPage() {
 
   const handleApprovePaidPromo = async (promo: PromoCodeRecord) => {
     try {
-      await updateDoc(doc(db, 'promo_codes', promo.code), {
-        paymentStatus: 'paid',
-        isActive: true,
-        updatedAt: serverTimestamp(),
+      await apiJson(`/api/admin/promocodes/${encodeURIComponent(promo.code)}/verify`, {
+        method: 'POST',
+        headers: { 'X-Admin-Session': adminSession },
+        body: JSON.stringify({ action: 'approve' }),
       });
-      if (promo.creatorUid) {
-        await setDoc(doc(collection(db, 'notifications')), {
-          userId: promo.creatorUid,
-          type: 'promo',
-          title: `Промокод ${promo.code} активирован!`,
-          body: `Оплата 5 000 сум подтверждена. Делитесь кодом с друзьями и получайте +${promo.creatorRewardPerUse || 10} R$ за каждого!`,
-          isMarketing: false,
-          isRead: false,
-          linkTab: 'promocodes',
-          createdAt: serverTimestamp(),
-        });
-      }
-      await logAction('approve_paid_promo', 'promo_code', promo.code, '5000 UZS verified');
+      await fetchAdminDataset();
       pushToast(`Промокод ${promo.code} активирован`, undefined, 'success');
     } catch (err: any) {
       pushToast('Ошибка активации промокода', err?.message, 'error');
@@ -847,24 +596,12 @@ export function AdminPage() {
 
   const handleRejectPaidPromo = async (promo: PromoCodeRecord) => {
     try {
-      await updateDoc(doc(db, 'promo_codes', promo.code), {
-        paymentStatus: 'rejected',
-        isActive: false,
-        updatedAt: serverTimestamp(),
+      await apiJson(`/api/admin/promocodes/${encodeURIComponent(promo.code)}/verify`, {
+        method: 'POST',
+        headers: { 'X-Admin-Session': adminSession },
+        body: JSON.stringify({ action: 'reject' }),
       });
-      if (promo.creatorUid) {
-        await setDoc(doc(collection(db, 'notifications')), {
-          userId: promo.creatorUid,
-          type: 'promo',
-          title: `Оплата промокода ${promo.code} отклонена`,
-          body: 'Проверьте чек и обратитесь в чат поддержки, если возникла ошибка.',
-          isMarketing: false,
-          isRead: false,
-          linkTab: 'promocodes',
-          createdAt: serverTimestamp(),
-        });
-      }
-      await logAction('reject_paid_promo', 'promo_code', promo.code, 'Receipt rejected');
+      await fetchAdminDataset();
       pushToast(`Оплата ${promo.code} отклонена`, undefined, 'info');
     } catch (err: any) {
       pushToast('Ошибка отклонения', err?.message, 'error');
@@ -876,51 +613,12 @@ export function AdminPage() {
     nextStatus: 'completed' | 'rejected'
   ) => {
     try {
-      if (nextStatus === 'completed') {
-        await updateDoc(doc(db, 'promo_withdrawals', w.id), {
-          status: 'completed',
-          updatedAt: serverTimestamp(),
-        });
-        await setDoc(doc(collection(db, 'notifications')), {
-          userId: w.userId,
-          type: 'bonus',
-          title: `Вывод ${w.amountRobux} R$ выполнен!`,
-          body: `Robux по промокоду ${w.promoCode} отправлены на аккаунт ${w.robloxUsername}.`,
-          isMarketing: false,
-          isRead: false,
-          linkTab: 'promocodes',
-          createdAt: serverTimestamp(),
-        });
-      } else {
-        await runTransaction(db, async (tx) => {
-          const wRef = doc(db, 'promo_withdrawals', w.id);
-          const pRef = doc(db, 'promo_codes', w.promoCode);
-          const pSnap = await tx.get(pRef);
-          tx.update(wRef, {
-            status: 'rejected',
-            updatedAt: serverTimestamp(),
-          });
-          if (pSnap.exists()) {
-            const pData = pSnap.data() as PromoCodeRecord;
-            tx.update(pRef, {
-              creatorBalanceRobux: (pData.creatorBalanceRobux || 0) + w.amountRobux,
-              creatorWithdrawnRobux: Math.max(0, (pData.creatorWithdrawnRobux || 0) - w.amountRobux),
-              updatedAt: serverTimestamp(),
-            });
-          }
-        });
-        await setDoc(doc(collection(db, 'notifications')), {
-          userId: w.userId,
-          type: 'bonus',
-          title: `Заявка на вывод ${w.amountRobux} R$ отклонена`,
-          body: `Robux возвращены на баланс промокода ${w.promoCode}.`,
-          isMarketing: false,
-          isRead: false,
-          linkTab: 'promocodes',
-          createdAt: serverTimestamp(),
-        });
-      }
-      await logAction(`promo_withdrawal_${nextStatus}`, 'promo_withdrawal', w.id, `${w.promoCode}: ${w.amountRobux} R$`);
+      await apiJson(`/api/admin/withdrawals/${encodeURIComponent(w.id)}/resolve`, {
+        method: 'POST',
+        headers: { 'X-Admin-Session': adminSession },
+        body: JSON.stringify({ status: nextStatus }),
+      });
+      await fetchAdminDataset();
       pushToast(
         nextStatus === 'completed' ? 'Вывод отмечен выполненным' : 'Заявка отклонена, R$ возвращены',
         undefined,
@@ -934,20 +632,18 @@ export function AdminPage() {
   const handleSavePricing = async (e: React.FormEvent) => {
     e.preventDefault();
     try {
-      await setDoc(
-        doc(db, 'site_settings', 'public'),
-        {
-          ...siteSettings,
+      await apiJson('/api/admin/pricing', {
+        method: 'POST',
+        headers: { 'X-Admin-Session': adminSession },
+        body: JSON.stringify({
           minRobuxLimit: Number(priceForm.minRobuxLimit),
           maxRobuxLimit: Number(priceForm.maxRobuxLimit),
           pricePer80: Number(priceForm.pricePer80),
           rateLow: Number(priceForm.rateLow),
           rateHigh: Number(priceForm.rateHigh),
-          updatedAt: serverTimestamp(),
-        },
-        { merge: true }
-      );
-      await logAction('update_pricing', 'site_settings', 'public', `Max limit: ${priceForm.maxRobuxLimit}`);
+        }),
+      });
+      await Promise.all([refreshPublicData(), fetchAdminDataset()]);
       pushToast('Настройки цен и лимитов сохранены', undefined, 'success');
     } catch (err: any) {
       pushToast('Ошибка сохранения цен', err?.message, 'error');
@@ -960,33 +656,21 @@ export function AdminPage() {
       const nextExpiresAt = promoForm.expiresAtDate
         ? `${promoForm.expiresAtDate}T23:59:59+05:00`
         : DEFAULT_PROMO_EXPIRES_AT;
-      await setDoc(
-        doc(db, 'promotions', 'plus_100_robux'),
-        {
-          ...promo100,
-          promoId: 'plus_100_robux',
+      await apiJson('/api/admin/promotions', {
+        method: 'POST',
+        headers: { 'X-Admin-Session': adminSession },
+        body: JSON.stringify({
           oldPriceUzs: Number(promoForm.oldPriceUzs),
           promoPriceUzs: Number(promoForm.promoPriceUzs),
           bonusAmount: Number(promoForm.bonusAmount),
-          maxClaims: Number(promoForm.maxClaims),
           expiresAt: nextExpiresAt,
           isActive: promoForm.isActive,
-          updatedAt: serverTimestamp(),
-        },
-        { merge: true }
-      );
-      await setDoc(
-        doc(db, 'site_settings', 'public'),
-        {
-          ...siteSettings,
           secretTargetUsers: Number(promoForm.secretTargetUsers),
           secretTargetOrders: Number(promoForm.secretTargetOrders),
           secretBonusRobux: Number(promoForm.secretBonusRobux),
-          updatedAt: serverTimestamp(),
-        },
-        { merge: true }
-      );
-      await logAction('update_promotions', 'promotions', 'plus_100_robux', `Active=${promoForm.isActive}`);
+        }),
+      });
+      await Promise.all([refreshPublicData(), fetchAdminDataset()]);
       pushToast('Акции и секретный бонус обновлены', undefined, 'success');
     } catch (err: any) {
       pushToast('Ошибка сохранения акций', err?.message, 'error');
@@ -996,23 +680,12 @@ export function AdminPage() {
   const handleSavePaymentConfig = async (e: React.FormEvent) => {
     e.preventDefault();
     try {
-      const token = await getIdToken();
-      const resp = await fetch('/api/admin/payment-config', {
+      await apiJson('/api/admin/payment-config', {
         method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${token}`,
-          'X-Admin-Session': adminSession,
-        },
+        headers: { 'X-Admin-Session': adminSession },
         body: JSON.stringify(payForm),
       });
-      if (!resp.ok) throw new Error('Ошибка сохранения на сервере');
-      await setDoc(
-        doc(db, 'site_settings', 'public'),
-        { ...siteSettings, supportTelegram: payForm.supportTelegram, updatedAt: serverTimestamp() },
-        { merge: true }
-      );
-      await logAction('update_payment_config', 'payment_config', 'server', `Telegram=${payForm.supportTelegram}`);
+      await Promise.all([refreshPublicData(), fetchAdminDataset()]);
       pushToast('Реквизиты и Telegram сохранены', undefined, 'success');
     } catch (err: any) {
       pushToast('Ошибка сохранения реквизитов', err?.message, 'error');
@@ -1020,22 +693,10 @@ export function AdminPage() {
   };
 
   const handleDownloadBackup = async () => {
-    const token = await getIdToken();
-    const resp = await fetch('/api/admin/backup', {
+    const resp = await apiFetch('/api/admin/backup', {
       method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: `Bearer ${token}`,
-        'X-Admin-Session': adminSession,
-      },
-      body: JSON.stringify({
-        snapshot: {
-          ordersCount: orders.length,
-          usersCount: allUsers.length,
-          promoCodes,
-          siteSettings,
-        },
-      }),
+      headers: { 'X-Admin-Session': adminSession },
+      body: JSON.stringify({}),
     });
     if (resp.ok) {
       const data = await resp.json();
@@ -1046,7 +707,31 @@ export function AdminPage() {
       a.download = `starpay-backup-${Date.now()}.json`;
       a.click();
       URL.revokeObjectURL(url);
-      await logAction('download_backup', 'system', 'backup', 'Exported database snapshot');
+      await fetchAdminDataset();
+    }
+  };
+
+  const handleRestoreBackup = async (file: File | null) => {
+    if (!file) return;
+    try {
+      const text = await file.text();
+      const parsed = JSON.parse(text);
+      const res = await apiJson<{ ordersCount: number; promoCodesCount: number; reviewsCount: number }>(
+        '/api/admin/restore',
+        {
+          method: 'POST',
+          headers: { 'X-Admin-Session': adminSession },
+          body: JSON.stringify(parsed),
+        }
+      );
+      await Promise.all([fetchAdminDataset(), refreshUserData(), refreshPublicData()]);
+      pushToast(
+        'Резервная копия восстановлена!',
+        `Заказов: ${res.ordersCount}, промокодов: ${res.promoCodesCount}, отзывов: ${res.reviewsCount}`,
+        'success'
+      );
+    } catch (err: any) {
+      pushToast('Ошибка восстановления Backup', err?.message, 'error');
     }
   };
 
@@ -1174,7 +859,7 @@ export function AdminPage() {
                 <div className="font-mono-num font-bold text-amber-500">{o.orderNumber}</div>
                 <div className="text-xs text-slate-500">Email: {o.userEmail}</div>
                 <div className="text-xs text-slate-500">
-                  Дата: {o.createdAt?.toDate ? o.createdAt.toDate().toLocaleString('ru-RU') : '—'}
+                  Дата: {o.createdAt ? new Date(o.createdAt).toLocaleString('ru-RU') : '—'}
                 </div>
               </div>
 
@@ -1342,7 +1027,7 @@ export function AdminPage() {
                         <strong>{l.action}</strong> · {l.details}
                       </span>
                       <span className="font-mono-num text-slate-400">
-                        {l.createdAt?.toDate ? l.createdAt.toDate().toLocaleString('ru-RU') : ''}
+                        {l.createdAt ? new Date(l.createdAt).toLocaleString('ru-RU') : ''}
                       </span>
                     </div>
                   ))}
@@ -1664,12 +1349,13 @@ export function AdminPage() {
                     </div>
                     <div className="flex items-center gap-2">
                       <button
-                        onClick={() =>
-                          updateDoc(doc(db, 'promo_codes', pc.code), {
-                            isActive: !pc.isActive,
-                            updatedAt: serverTimestamp(),
-                          })
-                        }
+                        onClick={async () => {
+                          await apiJson(`/api/admin/promocodes/${encodeURIComponent(pc.code)}/toggle`, {
+                            method: 'PATCH',
+                            headers: { 'X-Admin-Session': adminSession },
+                          });
+                          await fetchAdminDataset();
+                        }}
                         className={`px-3 py-1 rounded-lg text-xs font-semibold cursor-pointer ${
                           pc.isActive ? 'bg-emerald-500/15 text-emerald-500' : 'bg-slate-200 dark:bg-white/10'
                         }`}
@@ -1677,7 +1363,13 @@ export function AdminPage() {
                         {pc.isActive ? 'Активен' : 'Отключён'}
                       </button>
                       <button
-                        onClick={() => deleteDoc(doc(db, 'promo_codes', pc.code))}
+                        onClick={async () => {
+                          await apiJson(`/api/admin/promocodes/${encodeURIComponent(pc.code)}`, {
+                            method: 'DELETE',
+                            headers: { 'X-Admin-Session': adminSession },
+                          });
+                          await fetchAdminDataset();
+                        }}
                         className="p-1.5 text-rose-500 hover:bg-rose-500/10 rounded-lg cursor-pointer"
                       >
                         <Trash2 className="w-4 h-4" />
@@ -2092,22 +1784,38 @@ export function AdminPage() {
                 </form>
               </div>
 
-              {/* Database Backup */}
+              {/* Database Backup & Restore */}
               <div className="rounded-2xl border border-slate-200 dark:border-white/10 bg-white dark:bg-[#10101C] p-6 space-y-5">
                 <div className="flex flex-wrap items-center justify-between gap-4">
                   <div>
                     <h2 className="font-display text-lg font-bold">Резервное копирование базы данных</h2>
                     <p className="text-xs text-slate-500">
-                      Экспортирует заказы, настройки, промокоды и метаданные сервера в JSON-файл.
+                      Экспортирует или восстанавливает заказы, настройки, промокоды и отзывы из JSON-файла.
                     </p>
                   </div>
-                  <button
-                    onClick={handleDownloadBackup}
-                    className="px-5 py-2.5 rounded-xl bg-amber-400 text-slate-950 font-bold text-xs flex items-center gap-2 cursor-pointer"
-                  >
-                    <Download className="w-4 h-4" />
-                    <span>Скачать Backup JSON</span>
-                  </button>
+                  <div className="flex flex-wrap items-center gap-2.5">
+                    <button
+                      onClick={handleDownloadBackup}
+                      className="px-5 py-2.5 rounded-xl bg-amber-400 text-slate-950 font-bold text-xs flex items-center gap-2 cursor-pointer"
+                    >
+                      <Download className="w-4 h-4" />
+                      <span>Скачать Backup JSON</span>
+                    </button>
+                    <label className="px-5 py-2.5 rounded-xl border border-slate-300 dark:border-white/15 hover:bg-slate-100 dark:hover:bg-white/10 font-bold text-xs flex items-center gap-2 cursor-pointer">
+                      <UploadCloud className="w-4 h-4 text-teal-500" />
+                      <span>Восстановить из Backup</span>
+                      <input
+                        type="file"
+                        accept=".json,application/json"
+                        className="hidden"
+                        onChange={(e) => {
+                          const file = e.target.files?.[0] || null;
+                          void handleRestoreBackup(file);
+                          e.target.value = '';
+                        }}
+                      />
+                    </label>
+                  </div>
                 </div>
               </div>
             </div>

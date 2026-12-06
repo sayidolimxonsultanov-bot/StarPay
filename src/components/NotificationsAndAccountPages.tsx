@@ -6,19 +6,17 @@ import {
   LogOut,
   Sun,
   Moon,
-  MailWarning,
   Gift,
   ShoppingBag,
   ShieldCheck,
 } from 'lucide-react';
-import { doc, updateDoc, serverTimestamp } from 'firebase/firestore';
-import { db } from '../lib/firebase';
+import { apiJson } from '../lib/api';
 import { useApp } from '../context/AppContext';
 import { formatUzs } from '../lib/pricing';
 import type { Language } from '../types';
 
 export function NotificationsPage() {
-  const { user, profile, notifications, setAuthModalOpen, navigate, t } = useApp();
+  const { user, profile, notifications, setAuthModalOpen, navigate, refreshUserData, t } = useApp();
 
   if (!user) {
     return (
@@ -42,22 +40,27 @@ export function NotificationsPage() {
   const visible = notifications.filter((n) => marketingEnabled || !n.isMarketing);
 
   const toggleMarketing = async () => {
-    await updateDoc(doc(db, 'profiles', user.uid), {
-      marketingNotifications: !marketingEnabled,
-      updatedAt: serverTimestamp(),
+    await apiJson('/api/profile', {
+      method: 'PATCH',
+      body: JSON.stringify({ marketingNotifications: !marketingEnabled }),
     });
+    await refreshUserData();
   };
 
   const markRead = async (id: string) => {
-    await updateDoc(doc(db, 'notifications', id), { isRead: true });
+    await apiJson('/api/notifications/read', {
+      method: 'POST',
+      body: JSON.stringify({ id }),
+    });
+    await refreshUserData();
   };
 
   const markAllRead = async () => {
-    await Promise.all(
-      visible
-        .filter((n) => !n.isRead)
-        .map((n) => updateDoc(doc(db, 'notifications', n.id), { isRead: true }))
-    );
+    await apiJson('/api/notifications/read', {
+      method: 'POST',
+      body: JSON.stringify({ id: 'all' }),
+    });
+    await refreshUserData();
   };
 
   return (
@@ -102,7 +105,7 @@ export function NotificationsPage() {
             <div
               key={n.id}
               onClick={() => {
-                if (!n.isRead) markRead(n.id);
+                if (!n.isRead) void markRead(n.id);
                 if (n.linkTab) navigate(n.linkTab as any);
               }}
               className={`rounded-2xl border p-4 transition-colors cursor-pointer ${
@@ -140,9 +143,9 @@ export function AccountPage() {
     setLanguage,
     theme,
     setTheme,
-    resendEmailVerification,
     logout,
     setAuthModalOpen,
+    refreshUserData,
     navigate,
     t,
     pushToast,
@@ -181,10 +184,11 @@ export function AccountPage() {
     if (newUsername.trim().length < 2) return;
     setSaving(true);
     try {
-      await updateDoc(doc(db, 'profiles', user.uid), {
-        username: newUsername.trim().slice(0, 40),
-        updatedAt: serverTimestamp(),
+      await apiJson('/api/profile', {
+        method: 'PATCH',
+        body: JSON.stringify({ username: newUsername.trim().slice(0, 40) }),
       });
+      await refreshUserData();
       pushToast('Профиль обновлён', undefined, 'success');
     } catch (err: any) {
       pushToast('Ошибка обновления профиля', err?.message, 'error');
@@ -193,29 +197,12 @@ export function AccountPage() {
     }
   };
 
-  const regDate = userRecord?.createdAt?.toDate
-    ? userRecord.createdAt.toDate().toLocaleDateString('ru-RU')
+  const regDate = userRecord?.createdAt
+    ? new Date(userRecord.createdAt).toLocaleDateString('ru-RU')
     : 'Сегодня';
 
   return (
     <div className="max-w-5xl mx-auto px-4 sm:px-6 py-10 space-y-8">
-      {!user.emailVerified && (
-        <div className="rounded-2xl border border-amber-500/30 bg-amber-500/10 p-4 flex flex-wrap items-center justify-between gap-3 text-sm text-amber-700 dark:text-amber-300">
-          <span className="flex items-center gap-2">
-            <MailWarning className="w-5 h-5 shrink-0" />
-            <span>{t('auth_verify_banner')}</span>
-          </span>
-          <button
-            onClick={async () => {
-              await resendEmailVerification();
-              pushToast('Письмо подтверждения отправлено повторно', undefined, 'success');
-            }}
-            className="px-4 py-1.5 rounded-xl bg-amber-400 text-slate-950 font-bold text-xs cursor-pointer"
-          >
-            {t('auth_resend_verify')}
-          </button>
-        </div>
-      )}
 
       {/* Profile Card */}
       <div className="rounded-3xl border border-slate-200 dark:border-white/10 bg-white dark:bg-[#10101C] p-6 sm:p-8 flex flex-col sm:flex-row sm:items-center justify-between gap-6">

@@ -2,13 +2,12 @@ import { useState } from 'react';
 import { motion } from 'motion/react';
 import confetti from 'canvas-confetti';
 import { Gift, Users, ShoppingBag, Sparkles, CheckCircle2, Lock } from 'lucide-react';
-import { collection, doc, setDoc, updateDoc, serverTimestamp } from 'firebase/firestore';
-import { db, handleFirestoreError, OperationType } from '../lib/firebase';
+import { apiJson } from '../lib/api';
 import { useApp } from '../context/AppContext';
 import { RobuxCoin3D } from './RobuxCoin3D';
 
 export function SecretBonusPage() {
-  const { user, profile, siteSettings, t, setAuthModalOpen, pushToast } = useApp();
+  const { user, profile, siteSettings, t, setAuthModalOpen, refreshUserData, pushToast } = useApp();
   const [claiming, setClaiming] = useState(false);
   const [justOpened, setJustOpened] = useState(false);
 
@@ -43,34 +42,14 @@ export function SecretBonusPage() {
 
     setClaiming(true);
     try {
-      await updateDoc(doc(db, 'profiles', user.uid), {
-        secretBonusClaimed: true,
-        updatedAt: serverTimestamp(),
+      const res = await apiJson<{ amountRobux: number }>('/api/bonuses/secret', {
+        method: 'POST',
       });
-
-      await setDoc(doc(collection(db, 'bonuses')), {
-        userId: user.uid,
-        type: 'secret_100',
-        amountRobux: siteSettings.secretBonusRobux || 100,
-        description: `Секретный бонус сообщества (${siteSettings.secretBonusRobux || 100} R$)`,
-        createdAt: serverTimestamp(),
-      });
-
-      await setDoc(doc(collection(db, 'notifications')), {
-        userId: user.uid,
-        type: 'secret_gift',
-        title: 'Секретный бонус получен!',
-        body: `На ваш бонусный баланс зачислено ${siteSettings.secretBonusRobux || 100} Robux.`,
-        isMarketing: false,
-        isRead: false,
-        linkTab: 'account',
-        createdAt: serverTimestamp(),
-      });
-
+      await refreshUserData();
       triggerCelebration();
-      pushToast('Секретный подарок открыт!', `+${siteSettings.secretBonusRobux || 100} Robux`, 'success');
-    } catch (err) {
-      handleFirestoreError(err, OperationType.WRITE, 'bonuses');
+      pushToast('Секретный подарок открыт!', `+${res.amountRobux} Robux`, 'success');
+    } catch (err: any) {
+      pushToast('Ошибка получения бонуса', err?.message, 'error');
     } finally {
       setClaiming(false);
     }

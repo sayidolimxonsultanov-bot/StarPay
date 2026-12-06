@@ -13,16 +13,7 @@ import {
   Loader2,
   Tag,
 } from 'lucide-react';
-import {
-  collection,
-  doc,
-  getDoc,
-  setDoc,
-  updateDoc,
-  serverTimestamp,
-  runTransaction,
-} from 'firebase/firestore';
-import { db, handleFirestoreError, OperationType } from '../lib/firebase';
+import { apiFetch, apiJson } from '../lib/api';
 import { useApp } from '../context/AppContext';
 import { sendTelegramNotify } from '../lib/telegram';
 import {
@@ -34,6 +25,7 @@ import {
 } from '../lib/pricing';
 import type {
   CurrencyCode,
+  OrderRecord,
   PaymentConfig,
   PaymentMethod,
   PromoCodeRecord,
@@ -53,9 +45,10 @@ export function CheckoutModal() {
     checkoutModalOpen,
     closeCheckout,
     getIdToken,
+    refreshUserData,
+    refreshPublicData,
     t,
     pushToast,
-    wsSocket,
     navigate,
   } = useApp();
 
@@ -79,7 +72,6 @@ export function CheckoutModal() {
 
   const [createdOrderId, setCreatedOrderId] = useState('');
   const [createdOrderNumber, setCreatedOrderNumber] = useState('');
-  const [createdPaymentId, setCreatedPaymentId] = useState('');
   const [paymentConfig, setPaymentConfig] = useState<PaymentConfig | null>(null);
   const [copiedField, setCopiedField] = useState('');
 
@@ -202,33 +194,10 @@ export function CheckoutModal() {
     if (!code) return;
     setPromoStatusMsg('');
     try {
-      const snap = await getDoc(doc(db, 'promo_codes', code));
-      if (!snap.exists()) {
-        setAppliedPromo(null);
-        setPromoStatusMsg('Промокод не найден.');
-        return;
-      }
-      const promo = { id: snap.id, ...(snap.data() as Omit<PromoCodeRecord, 'id'>) };
-      if (!promo.isActive) {
-        setAppliedPromo(null);
-        setPromoStatusMsg('Промокод отключён.');
-        return;
-      }
-      if (promo.usedCount >= promo.maxUses) {
-        setAppliedPromo(null);
-        setPromoStatusMsg('Лимит использований промокода исчерпан.');
-        return;
-      }
-      if (promo.expiresAt && new Date(promo.expiresAt).getTime() < Date.now()) {
-        setAppliedPromo(null);
-        setPromoStatusMsg('Срок действия промокода истёк.');
-        return;
-      }
-      if (promo.creatorUid && promo.creatorUid === user.uid) {
-        setAppliedPromo(null);
-        setPromoStatusMsg('Нельзя использовать собственный реферальный промокод.');
-        return;
-      }
+      const { promo } = await apiJson<{ promo: PromoCodeRecord }>('/api/promocodes/check', {
+        method: 'POST',
+        body: JSON.stringify({ code }),
+      });
       setAppliedPromo(promo);
       const minNote =
         promo.minOrderRobux && amount < promo.minOrderRobux
@@ -243,8 +212,9 @@ export function CheckoutModal() {
           promo.bonusRobux ? `+${promo.bonusRobux} R$` : ''
         }`
       );
-    } catch {
-      setPromoStatusMsg('Не удалось проверить промокод.');
+    } catch (err: any) {
+      setAppliedPromo(null);
+      setPromoStatusMsg(err?.message || 'Не удалось проверить промокод.');
     }
   };
 
@@ -256,150 +226,43 @@ export function CheckoutModal() {
 
     setCreatingOrder(true);
     try {
-      const orderRef = doc(collection(db, 'orders'));
-      const paymentRef = doc(collection(db, 'payments'));
-      const orderNumber = `RX-${Math.floor(100000 + Math.random() * 900000)}`;
-
       const promoQualifies = Boolean(
         appliedPromo && (!appliedPromo.minOrderRobux || pricing.amount >= appliedPromo.minOrderRobux)
       );
 
-      await setDoc(orderRef, {
-        orderNumber,
-        userId: user.uid,
-        userEmail: user.email || `${user.uid}@robux.us`,
-        robloxUsername: robloxUser.username,
-        robloxUserId: robloxUser.userId,
-        robloxDisplayName: robloxUser.displayName,
-        robloxAvatar: robloxUser.avatarUrl || '',
-        robuxAmount: pricing.amount,
-        bonusRobux: pricing.bonusRobux,
-        promoBonusRobux: pricing.promoCodeBonusRobux,
-        totalRobux: pricing.totalRobux,
-        basePriceUzs: pricing.basePriceUzs,
-        discountUzs: pricing.basePriceUzs - pricing.finalPriceUzs,
-        totalPriceUzs: pricing.finalPriceUzs,
-        promoCode: promoQualifies && appliedPromo ? appliedPromo.code : '',
-        paymentMethod,
-        status: 'pending_payment',
-        createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
-      });
-
-      await setDoc(paymentRef, {
-        orderId: orderRef.id,
-        orderNumber,
-        userId: user.uid,
-        method: paymentMethod,
-        amountUzs: pricing.finalPriceUzs,
-        status: 'pending',
-        createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
-      });
-
-      // Save linked Roblox username on profile
-      try {
-        await updateDoc(doc(db, 'profiles', user.uid), {
+      const { order } = await apiJson<{ order: OrderRecord; paymentId: string }>('/api/orders', {
+        method: 'POST',
+        body: JSON.stringify({
+          amount: pricing.amount,
           robloxUsername: robloxUser.username,
           robloxUserId: robloxUser.userId,
-          updatedAt: serverTimestamp(),
-        });
-      } catch {
-        // Non-critical
-      }
-
-      // Record +100 Robux promo usage (unlimited across repeat orders)
-      if (pricing.isPromo100Applied) {
-        try {
-          await runTransaction(db, async (tx) => {
-            const pRef = doc(db, 'promotions', 'plus_100_robux');
-            const pSnap = await tx.get(pRef);
-            if (pSnap.exists()) {
-              const pData = pSnap.data();
-              const nextClaimed = (pData.claimedCount || 0) + 1;
-              tx.update(pRef, {
-                claimedCount: nextClaimed,
-                updatedAt: serverTimestamp(),
-              });
-            }
-          });
-          await setDoc(doc(collection(db, 'bonuses')), {
-            userId: user.uid,
-            type: 'promo_100',
-            amountRobux: pricing.bonusRobux,
-            orderId: orderRef.id,
-            description: `Акция +${pricing.bonusRobux} Robux к заказу ${orderNumber}`,
-            createdAt: serverTimestamp(),
-          });
-        } catch {
-          // Non-blocking if campaign doc not seeded yet
-        }
-      }
-
-      // Increment promo code usage if applied and threshold met
-      if (appliedPromo && promoQualifies) {
-        try {
-          await updateDoc(doc(db, 'promo_codes', appliedPromo.code), {
-            usedCount: appliedPromo.usedCount + 1,
-            updatedAt: serverTimestamp(),
-          });
-          if (appliedPromo.bonusRobux > 0) {
-            await setDoc(doc(collection(db, 'bonuses')), {
-              userId: user.uid,
-              type: 'promo_code',
-              amountRobux: appliedPromo.bonusRobux,
-              orderId: orderRef.id,
-              description: `Промокод ${appliedPromo.code} (${orderNumber})`,
-              createdAt: serverTimestamp(),
-            });
-          }
-        } catch {
-          // Non-blocking
-        }
-      }
-
-      // Create user notification
-      await setDoc(doc(collection(db, 'notifications')), {
-        userId: user.uid,
-        type: 'order',
-        title: `Заказ ${orderNumber} создан`,
-        body: `Ожидает оплаты ${formatUzs(pricing.finalPriceUzs)} сум (${pricing.totalRobux} R$).`,
-        isMarketing: false,
-        isRead: false,
-        linkTab: 'orders',
-        createdAt: serverTimestamp(),
+          robloxDisplayName: robloxUser.displayName,
+          robloxAvatar: robloxUser.avatarUrl || '',
+          paymentMethod,
+          promoCode: promoQualifies && appliedPromo ? appliedPromo.code : '',
+        }),
       });
 
-      // Notify admins over WebSocket & Telegram
-      if (wsSocket && wsSocket.readyState === WebSocket.OPEN) {
-        wsSocket.send(JSON.stringify({ type: 'order:new', orderNumber }));
-      }
       void sendTelegramNotify(getIdToken, {
         event: 'order_new',
-        orderNumber,
-        robloxUsername: robloxUser.username,
-        totalRobux: pricing.totalRobux,
-        totalPriceUzs: pricing.finalPriceUzs,
-        paymentMethod,
+        orderNumber: order.orderNumber,
+        robloxUsername: order.robloxUsername,
+        totalRobux: order.totalRobux,
+        totalPriceUzs: order.totalPriceUzs,
+        paymentMethod: order.paymentMethod,
       });
 
-      // Fetch payment requisites securely
-      const token = await getIdToken();
-      if (token) {
-        const payResp = await fetch('/api/config/payment', {
-          headers: { Authorization: `Bearer ${token}` },
-        });
-        if (payResp.ok) {
-          setPaymentConfig((await payResp.json()) as PaymentConfig);
-        }
+      const payResp = await apiFetch('/api/config/payment');
+      if (payResp.ok) {
+        setPaymentConfig((await payResp.json()) as PaymentConfig);
       }
 
-      setCreatedOrderId(orderRef.id);
-      setCreatedOrderNumber(orderNumber);
-      setCreatedPaymentId(paymentRef.id);
+      setCreatedOrderId(order.id);
+      setCreatedOrderNumber(order.orderNumber);
       setStep('payment');
-    } catch (err) {
-      handleFirestoreError(err, OperationType.CREATE, 'orders');
+      await Promise.all([refreshUserData(), refreshPublicData()]);
+    } catch (err: any) {
+      pushToast('Ошибка создания заказа', err?.message, 'error');
     } finally {
       setCreatingOrder(false);
     }
@@ -435,15 +298,11 @@ export function CheckoutModal() {
     setUploadError('');
 
     try {
-      const token = await getIdToken();
-      if (!token) throw new Error('Требуется авторизация');
-
       const formData = new FormData();
       formData.append('file', receiptFile);
 
-      const uploadResp = await fetch('/api/uploads', {
+      const uploadResp = await apiFetch('/api/uploads', {
         method: 'POST',
-        headers: { Authorization: `Bearer ${token}` },
         body: formData,
       });
 
@@ -453,47 +312,11 @@ export function CheckoutModal() {
         return;
       }
 
-      await setDoc(doc(db, 'receipts', uploaded.fileId), {
-        receiptId: uploaded.fileId,
-        orderId: createdOrderId,
-        orderNumber: createdOrderNumber,
-        userId: user.uid,
-        fileName: uploaded.fileName,
-        mimeType: uploaded.mimeType,
-        fileSize: uploaded.fileSize,
-        status: 'submitted',
-        createdAt: serverTimestamp(),
+      await apiJson(`/api/orders/${encodeURIComponent(createdOrderId)}/receipt`, {
+        method: 'POST',
+        body: JSON.stringify({ fileId: uploaded.fileId }),
       });
 
-      await updateDoc(doc(db, 'orders', createdOrderId), {
-        status: 'receipt_sent',
-        receiptId: uploaded.fileId,
-        receiptFileName: uploaded.fileName,
-        receiptMimeType: uploaded.mimeType,
-        updatedAt: serverTimestamp(),
-      });
-
-      if (createdPaymentId) {
-        await updateDoc(doc(db, 'payments', createdPaymentId), {
-          status: 'submitted',
-          updatedAt: serverTimestamp(),
-        });
-      }
-
-      await setDoc(doc(collection(db, 'notifications')), {
-        userId: user.uid,
-        type: 'receipt',
-        title: `Чек по заказу ${createdOrderNumber} отправлен`,
-        body: 'Администратор проверит чек в ближайшее время. Сама загрузка не подтверждает оплату.',
-        isMarketing: false,
-        isRead: false,
-        linkTab: 'orders',
-        createdAt: serverTimestamp(),
-      });
-
-      if (wsSocket && wsSocket.readyState === WebSocket.OPEN) {
-        wsSocket.send(JSON.stringify({ type: 'order:receipt', orderNumber: createdOrderNumber }));
-      }
       void sendTelegramNotify(getIdToken, {
         event: 'order_receipt',
         orderNumber: createdOrderNumber,
@@ -504,6 +327,7 @@ export function CheckoutModal() {
 
       pushToast('Чек отправлен на проверку!', `Заказ ${createdOrderNumber}`, 'success');
       setStep('done');
+      await refreshUserData();
     } catch (err: any) {
       setUploadError(err?.message || 'Ошибка при отправке чека');
     } finally {
